@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../../app/theme/app_colors.dart';
+import '../../app/theme/app_tokens.dart';
 
 // widget sghir yaffichi label fi badge
 class AppBadge extends StatelessWidget {
@@ -9,6 +10,7 @@ class AppBadge extends StatelessWidget {
     required this.label,
     this.backgroundColor = AppColors.surfaceAlt,
     this.foregroundColor = AppColors.textPrimary,
+    this.icon,
   });
 
   // text eli bech yban fi badge
@@ -19,6 +21,7 @@ class AppBadge extends StatelessWidget {
 
   // couleur mte3 text
   final Color foregroundColor;
+  final IconData? icon;
 
   @override
   Widget build(BuildContext context) {
@@ -29,15 +32,26 @@ class AppBadge extends StatelessWidget {
       // decoration mte3 badge: couleur + rounded corners
       decoration: BoxDecoration(
         color: backgroundColor,
-        borderRadius: BorderRadius.circular(999),
+        borderRadius: BorderRadius.circular(AppRadius.pill),
       ),
 
       // label mte3 badge
-      child: Text(
-        label,
-        style: Theme.of(context).textTheme.labelMedium?.copyWith(
-              color: foregroundColor,
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (icon != null) ...[
+            Icon(icon, color: foregroundColor, size: 14),
+            const SizedBox(width: AppSpacing.xxs),
+          ],
+          Flexible(
+            child: Text(
+              label,
+              style: Theme.of(
+                context,
+              ).textTheme.labelMedium?.copyWith(color: foregroundColor),
             ),
+          ),
+        ],
       ),
     );
   }

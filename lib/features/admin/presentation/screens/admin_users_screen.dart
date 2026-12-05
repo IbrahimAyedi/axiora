@@ -1,14 +1,8 @@
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:flutter/material.dart';
+import '../../../../app/theme/app_colors.dart';
 
 // ── Palette shared with other admin screens ──────────────────────────────────
-const _pageBackground = Color(0xFFF4F7FB);
-const _cardBorder = Color(0xFFD8E2EE);
-const _navy = Color(0xFF123A63);
-const _blue = Color(0xFF1E6BD6);
-const _green = Color(0xFF1F8A5B);
-const _amber = Color(0xFFB7791F);
-const _textMuted = Color(0xFF627387);
 
 class AdminUsersScreen extends StatefulWidget {
   const AdminUsersScreen({super.key});
@@ -128,12 +122,8 @@ class _AdminUsersScreenState extends State<AdminUsersScreen> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      backgroundColor: _pageBackground,
+      backgroundColor: AppColors.background,
       appBar: AppBar(
-        backgroundColor: _pageBackground,
-        elevation: 0,
-        surfaceTintColor: Colors.transparent,
-        foregroundColor: _navy,
         title: const Text(
           'Utilisateurs',
           style: TextStyle(fontWeight: FontWeight.w800),
@@ -180,10 +170,10 @@ class _HeaderCard extends StatelessWidget {
       decoration: BoxDecoration(
         color: Colors.white,
         borderRadius: BorderRadius.circular(24),
-        border: Border.all(color: _cardBorder),
+        border: Border.all(color: AppColors.border),
         boxShadow: [
           BoxShadow(
-            color: _navy.withValues(alpha: 0.06),
+            color: AppColors.midnightNavy.withValues(alpha: 0.06),
             blurRadius: 20,
             offset: const Offset(0, 10),
           ),
@@ -195,10 +185,13 @@ class _HeaderCard extends StatelessWidget {
             width: 44,
             height: 44,
             decoration: BoxDecoration(
-              color: const Color(0xFFE9F1FF),
+              color: AppColors.infoLight,
               borderRadius: BorderRadius.circular(16),
             ),
-            child: const Icon(Icons.people_alt_outlined, color: _blue),
+            child: const Icon(
+              Icons.people_alt_outlined,
+              color: AppColors.trustBlue,
+            ),
           ),
           const SizedBox(width: 14),
           Expanded(
@@ -210,7 +203,7 @@ class _HeaderCard extends StatelessWidget {
                   style: TextStyle(
                     fontSize: 16,
                     fontWeight: FontWeight.w900,
-                    color: _navy,
+                    color: AppColors.midnightNavy,
                   ),
                 ),
                 const SizedBox(height: 2),
@@ -219,7 +212,7 @@ class _HeaderCard extends StatelessWidget {
                   style: TextStyle(
                     fontSize: 13,
                     fontWeight: FontWeight.w600,
-                    color: _textMuted,
+                    color: AppColors.textMuted,
                   ),
                 ),
               ],
@@ -228,16 +221,16 @@ class _HeaderCard extends StatelessWidget {
           Container(
             padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
             decoration: BoxDecoration(
-              color: _pageBackground,
+              color: AppColors.background,
               borderRadius: BorderRadius.circular(999),
-              border: Border.all(color: _cardBorder),
+              border: Border.all(color: AppColors.border),
             ),
             child: Text(
               '$count comptes',
               style: const TextStyle(
                 fontSize: 12,
                 fontWeight: FontWeight.w700,
-                color: _navy,
+                color: AppColors.midnightNavy,
               ),
             ),
           ),
@@ -260,13 +253,13 @@ class _SearchBar extends StatelessWidget {
       padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 6),
       child: TextField(
         controller: controller,
-        style: const TextStyle(fontSize: 14, color: _navy),
+        style: const TextStyle(fontSize: 14, color: AppColors.midnightNavy),
         decoration: InputDecoration(
           hintText: 'Rechercher par nom, email ou téléphone…',
-          hintStyle: const TextStyle(fontSize: 13, color: _textMuted),
+          hintStyle: const TextStyle(fontSize: 13, color: AppColors.textMuted),
           prefixIcon: const Icon(
             Icons.search_rounded,
-            color: _textMuted,
+            color: AppColors.textMuted,
             size: 20,
           ),
           filled: true,
@@ -277,15 +270,18 @@ class _SearchBar extends StatelessWidget {
           ),
           border: OutlineInputBorder(
             borderRadius: BorderRadius.circular(16),
-            borderSide: const BorderSide(color: _cardBorder),
+            borderSide: const BorderSide(color: AppColors.border),
           ),
           enabledBorder: OutlineInputBorder(
             borderRadius: BorderRadius.circular(16),
-            borderSide: const BorderSide(color: _cardBorder),
+            borderSide: const BorderSide(color: AppColors.border),
           ),
           focusedBorder: OutlineInputBorder(
             borderRadius: BorderRadius.circular(16),
-            borderSide: const BorderSide(color: _blue, width: 1.5),
+            borderSide: const BorderSide(
+              color: AppColors.trustBlue,
+              width: 1.5,
+            ),
           ),
         ),
       ),
@@ -307,14 +303,14 @@ class _UserList extends StatelessWidget {
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            Icon(Icons.people_outline, size: 48, color: _textMuted),
+            Icon(Icons.people_outline, size: 48, color: AppColors.textMuted),
             SizedBox(height: 12),
             Text(
               'Aucun utilisateur trouvé.',
               style: TextStyle(
                 fontSize: 15,
                 fontWeight: FontWeight.w600,
-                color: _textMuted,
+                color: AppColors.textMuted,
               ),
             ),
           ],
@@ -355,10 +351,10 @@ class _UserCard extends StatelessWidget {
       decoration: BoxDecoration(
         color: Colors.white,
         borderRadius: BorderRadius.circular(22),
-        border: Border.all(color: _cardBorder),
+        border: Border.all(color: AppColors.border),
         boxShadow: [
           BoxShadow(
-            color: _navy.withValues(alpha: 0.04),
+            color: AppColors.midnightNavy.withValues(alpha: 0.04),
             blurRadius: 14,
             offset: const Offset(0, 6),
           ),
@@ -372,9 +368,7 @@ class _UserCard extends StatelessWidget {
             width: 46,
             height: 46,
             decoration: BoxDecoration(
-              color: isAdmin
-                  ? const Color(0xFFE9F1FF)
-                  : const Color(0xFFEAF7F0),
+              color: isAdmin ? AppColors.infoLight : AppColors.successLight,
               shape: BoxShape.circle,
             ),
             alignment: Alignment.center,
@@ -383,7 +377,7 @@ class _UserCard extends StatelessWidget {
               style: TextStyle(
                 fontSize: 15,
                 fontWeight: FontWeight.w900,
-                color: isAdmin ? _blue : _green,
+                color: isAdmin ? AppColors.trustBlue : AppColors.success,
               ),
             ),
           ),
@@ -401,7 +395,7 @@ class _UserCard extends StatelessWidget {
                         style: const TextStyle(
                           fontSize: 14,
                           fontWeight: FontWeight.w800,
-                          color: _navy,
+                          color: AppColors.midnightNavy,
                         ),
                         overflow: TextOverflow.ellipsis,
                       ),
@@ -444,7 +438,7 @@ class _InfoLine extends StatelessWidget {
   Widget build(BuildContext context) {
     return Row(
       children: [
-        Icon(icon, size: 13, color: _textMuted),
+        Icon(icon, size: 13, color: AppColors.textMuted),
         const SizedBox(width: 5),
         Expanded(
           child: Text(
@@ -452,7 +446,7 @@ class _InfoLine extends StatelessWidget {
             style: const TextStyle(
               fontSize: 12,
               fontWeight: FontWeight.w600,
-              color: _textMuted,
+              color: AppColors.textMuted,
             ),
             overflow: TextOverflow.ellipsis,
           ),
@@ -473,12 +467,12 @@ class _RoleBadge extends StatelessWidget {
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
       decoration: BoxDecoration(
-        color: isAdmin ? const Color(0xFFE9F1FF) : const Color(0xFFEAF7F0),
+        color: isAdmin ? AppColors.infoLight : AppColors.successLight,
         borderRadius: BorderRadius.circular(999),
         border: Border.all(
           color: isAdmin
-              ? _blue.withValues(alpha: 0.24)
-              : _green.withValues(alpha: 0.24),
+              ? AppColors.trustBlue.withValues(alpha: 0.24)
+              : AppColors.success.withValues(alpha: 0.24),
         ),
       ),
       child: Text(
@@ -486,7 +480,7 @@ class _RoleBadge extends StatelessWidget {
         style: TextStyle(
           fontSize: 10,
           fontWeight: FontWeight.w900,
-          color: isAdmin ? _blue : _green,
+          color: isAdmin ? AppColors.trustBlue : AppColors.success,
         ),
       ),
     );
@@ -509,7 +503,7 @@ class _ErrorView extends StatelessWidget {
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            const Icon(Icons.error_outline, size: 48, color: _amber),
+            const Icon(Icons.error_outline, size: 48, color: AppColors.warning),
             const SizedBox(height: 12),
             Text(
               message,
@@ -517,13 +511,15 @@ class _ErrorView extends StatelessWidget {
               style: const TextStyle(
                 fontSize: 14,
                 fontWeight: FontWeight.w600,
-                color: _navy,
+                color: AppColors.midnightNavy,
               ),
             ),
             const SizedBox(height: 16),
             FilledButton.icon(
               onPressed: onRetry,
-              style: FilledButton.styleFrom(backgroundColor: _navy),
+              style: FilledButton.styleFrom(
+                backgroundColor: AppColors.midnightNavy,
+              ),
               icon: const Icon(Icons.refresh_rounded, size: 18),
               label: const Text('Réessayer'),
             ),

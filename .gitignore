@@ -18,11 +18,12 @@ migrate_working_dir/
 *.iws
 .idea/
 
-# VS Code
-# If you want to share VS Code settings, comment this line.
-.vscode/
+# The .vscode folder contains launch configuration and tasks you configure in
+# VS Code which you may wish to be included in version control, so this line
+# is commented out by default.
+#.vscode/
 
-# Flutter / Dart / Pub
+# Flutter/Dart/Pub related
 **/doc/api/
 **/ios/Flutter/.last_build_id
 .dart_tool/
@@ -32,17 +33,16 @@ migrate_working_dir/
 /build/
 /coverage/
 
-# Symbolication
+# Symbolication related
 app.*.symbols
 
-# Obfuscation
+# Obfuscation related
 app.*.map.json
 
-# Android Studio build artifacts
+# Android Studio will place build artifacts here
 /android/app/debug
 /android/app/profile
 /android/app/release
-
 # Secrets / local environment
 .env
 .env.*
@@ -50,9 +50,46 @@ app.*.map.json
 *.keystore
 *.jks
 key.properties
-serviceAccountKey.json
 
-# Python / AI backend
+# Local credentials, Android configuration, demo data and artifacts
+!.env.example
+.local/
+.local-*
+.axiora*
+.firebaserc
+google-services.json
+GoogleService-Info.plist
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.dpapi
+*.log
+*.dump
+*.backup
+*.bak
+*.db
+*.sqlite*
+*.mp4
+*.mov
+*.apk
+*.aab
+*.pt
+.venv/
+__pycache__/
+.pytest_cache/
+**/.angular/
+**/dist/
+**/node_modules/
+logs/
+recovery-artifacts/
+damage_ai/evidence/
+damage_ai/outputs/
+damage_ai/data/*cache.csv
+damage_ai/data/parts_prices_collected.csv
+
+# Historical AI component
 backend-ai/.venv/
 backend-ai/venv/
 backend-ai/env/
@@ -61,9 +98,6 @@ backend-ai/**/__pycache__/
 backend-ai/**/*.pyc
 backend-ai/.env
 backend-ai/.env.*
-!backend-ai/.env.example
-
-# AI generated / runtime files
 backend-ai/uploads/
 backend-ai/runs/
 backend-ai/datasets/
@@ -74,30 +108,22 @@ backend-ai/data/labels/
 backend-ai/*.zip
 backend-ai/*.rar
 backend-ai/*.mp4
-
-# AI datasets - do not commit
 backend-ai/CarDD_release/
 backend-ai/CarDD*/
 backend-ai/**/*CarDD*/
-
-# AI large model files
 backend-ai/*.pt
 backend-ai/**/*.pt
 backend-ai/*.onnx
 backend-ai/**/*.onnx
 backend-ai/*.engine
 backend-ai/**/*.engine
-
-# AI training outputs
 backend-ai/weights/
 backend-ai/**/weights/
 backend-ai/runs/
-
-# AI secrets
 backend-ai/serviceAccountKey.json
-
-# AI reports / generated outputs
 backend-ai/analysis_output/
 backend-ai/evaluation_outputs/
 backend-ai/*.ipynb
 backend-ai/search API.txt
+backend-ai/data/*cache.csv
+backend-ai/data/parts_prices_collected.csv

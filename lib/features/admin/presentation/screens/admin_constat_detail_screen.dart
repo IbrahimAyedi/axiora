@@ -1,20 +1,17 @@
 import 'package:cloud_firestore/cloud_firestore.dart';
-import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/material.dart';
+
+import '../../../../app/theme/app_tokens.dart';
 import 'package:go_router/go_router.dart';
 import 'package:intl/intl.dart';
 
 import '../../../../app/router/route_names.dart';
 import '../../../../core/models/document_scan.dart';
+import '../../../../core/services/cloud_functions_service.dart';
+import '../../../../core/widgets/auth_aware_image.dart';
+import '../../../../core/widgets/constat_evidence_image.dart';
 import '../../../constat/presentation/widgets/cost_estimation_summary.dart';
-
-const _pageBackground = Color(0xFFF4F7FB);
-const _cardBorder = Color(0xFFD8E2EE);
-const _navy = Color(0xFF123A63);
-const _blue = Color(0xFF1E6BD6);
-const _green = Color(0xFF1F8A5B);
-const _amber = Color(0xFFB7791F);
-const _textMuted = Color(0xFF627387);
+import '../../../../app/theme/app_colors.dart';
 
 class AdminConstatDetailScreen extends StatefulWidget {
   const AdminConstatDetailScreen({required this.constatId, super.key});
@@ -32,6 +29,7 @@ class _AdminConstatDetailScreenState extends State<AdminConstatDetailScreen> {
   bool _loading = true;
   String? _error;
   bool _approving = false;
+  bool _rejecting = false;
 
   @override
   void initState() {
@@ -40,6 +38,7 @@ class _AdminConstatDetailScreenState extends State<AdminConstatDetailScreen> {
   }
 
   Future<void> _load() async {
+    if (!mounted) return;
     setState(() {
       _loading = true;
       _error = null;
@@ -141,78 +140,27 @@ class _AdminConstatDetailScreenState extends State<AdminConstatDetailScreen> {
     final data = _data;
     if (data == null) return;
 
-    final adminUid = FirebaseAuth.instance.currentUser?.uid ?? '';
     final constatId = widget.constatId;
-    final ownerUid = data['ownerUid'] as String? ?? '';
-    final approverUid = data['approverUid'] as String?;
-
-    if (ownerUid.isEmpty) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Cannot approve: owner UID missing.')),
-        );
-      }
-      return;
-    }
 
     setState(() => _approving = true);
 
     try {
-      final now = DateTime.now().toIso8601String();
-      final adminFields = <String, dynamic>{
-        'adminReviewStatus': 'approved',
-        'adminReviewedAt': now,
-        'adminReviewedByUid': adminUid,
-      };
-
-      await FirebaseFirestore.instance
-          .collection('approved_constats')
-          .doc(constatId)
-          .update(adminFields);
-
-      debugPrint('[AdminApproval] approved_constats/$constatId updated');
-
-      try {
-        await FirebaseFirestore.instance
-            .collection('users')
-            .doc(ownerUid)
-            .collection('constats')
-            .doc(constatId)
-            .update(adminFields);
-        debugPrint(
-          '[AdminApproval] users/$ownerUid/constats/$constatId updated',
-        );
-      } on FirebaseException catch (e) {
-        debugPrint(
-          '[AdminApproval] Could not update owner constat: ${e.code} ${e.message}',
-        );
-      }
-
-      await _sendAdminApprovalNotification(
+      await CloudFunctionsService.instance.adminDecision(
         constatId: constatId,
-        targetUid: ownerUid,
-        ownerUid: ownerUid,
-        isOwner: true,
+        decision: 'approved',
       );
 
-      if (approverUid != null && approverUid.isNotEmpty) {
-        await _sendAdminApprovalNotification(
-          constatId: constatId,
-          targetUid: approverUid,
-          ownerUid: ownerUid,
-          isOwner: false,
-        );
-      }
+      debugPrint('[AdminApproval] Backend callable succeeded for $constatId');
+
+      // Reload data to reflect backend updates
+      await _load();
 
       if (mounted) {
-        setState(() {
-          _data = <String, dynamic>{..._data!, ...adminFields};
-          _approving = false;
-        });
+        setState(() => _approving = false);
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(
-            content: Text('Constat approved. Notifications sent.'),
-            backgroundColor: Color(0xFF2E7D32),
+            content: Text('Constat approved by backend. Notifications sent.'),
+            backgroundColor: AppColors.success,
           ),
         );
       }
@@ -227,65 +175,97 @@ class _AdminConstatDetailScreenState extends State<AdminConstatDetailScreen> {
     }
   }
 
-  Future<void> _sendAdminApprovalNotification({
-    required String constatId,
-    required String targetUid,
-    required String ownerUid,
-    required bool isOwner,
-  }) async {
-    final notificationId = 'notif_admin_approved_$constatId';
-    final body = isOwner
-        ? 'Your constat has been approved by admin.'
-        : 'The constat has been approved by admin.';
-
-    debugPrint(
-      '[NotifAdminApproval] Writing users/$targetUid/notifications/$notificationId',
+  Future<void> _showRejectDialog() async {
+    final reasonController = TextEditingController();
+    final reason = await showDialog<String>(
+      context: context,
+      animationStyle: AppMotion.overlay(context),
+      builder: (ctx) => AlertDialog(
+        title: const Text('Motif de rejet'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text(
+              'Saisissez le motif du rejet. Ce commentaire sera enregistré avec le dossier.',
+            ),
+            const SizedBox(height: 16),
+            TextField(
+              controller: reasonController,
+              maxLines: 3,
+              autofocus: true,
+              decoration: const InputDecoration(
+                hintText: 'Ex: Documents incomplets, informations incorrectes…',
+                border: OutlineInputBorder(),
+              ),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(null),
+            child: const Text('Annuler'),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(backgroundColor: Colors.red),
+            onPressed: () =>
+                Navigator.of(ctx).pop(reasonController.text.trim()),
+            child: const Text('Confirmer le rejet'),
+          ),
+        ],
+      ),
     );
+    reasonController.dispose();
+
+    if (reason == null || reason.isEmpty || !mounted) return;
+    await _rejectConstat(reason);
+  }
+
+  Future<void> _rejectConstat(String reason) async {
+    final data = _data;
+    if (data == null) return;
+
+    final constatId = widget.constatId;
+
+    setState(() => _rejecting = true);
 
     try {
-      await FirebaseFirestore.instance
-          .collection('users')
-          .doc(targetUid)
-          .collection('notifications')
-          .doc(notificationId)
-          .set({
-            'id': notificationId,
-            'userId': targetUid,
-            'type': 'admin_approval',
-            'title': 'Constat approved',
-            'body': body,
-            'constatId': constatId,
-            'ownerUid': ownerUid,
-            'read': false,
-            'createdAt': DateTime.now().toIso8601String(),
-          }, SetOptions(merge: true));
-      debugPrint(
-        '[NotifAdminApproval] SUCCESS - $notificationId for $targetUid',
+      await CloudFunctionsService.instance.adminDecision(
+        constatId: constatId,
+        decision: 'rejected',
+        comment: reason,
       );
-    } on FirebaseException catch (e) {
-      if (e.code == 'permission-denied') {
-        debugPrint(
-          '[NotifAdminApproval] PERMISSION_DENIED - $notificationId for $targetUid. '
-          'Check Firestore rules: allow create, update must be set for '
-          'users/{userId}/notifications/{notifId}.',
+
+      debugPrint('[AdminRejection] Backend callable succeeded for $constatId');
+
+      // Reload data to reflect backend updates
+      await _load();
+
+      if (mounted) {
+        setState(() => _rejecting = false);
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Constat rejected by backend. Notifications sent.'),
+            backgroundColor: Colors.red,
+          ),
         );
-      } else {
-        debugPrint('[NotifAdminApproval] ERROR - ${e.code}: ${e.message}');
       }
     } catch (e) {
-      debugPrint('[NotifAdminApproval] ERROR - $e');
+      debugPrint('[AdminRejection] ERROR: $e');
+      if (mounted) {
+        setState(() => _rejecting = false);
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text('Rejection failed: $e')));
+      }
     }
   }
 
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      backgroundColor: _pageBackground,
+      backgroundColor: AppColors.background,
       appBar: AppBar(
-        backgroundColor: _pageBackground,
-        elevation: 0,
-        surfaceTintColor: Colors.transparent,
-        foregroundColor: _navy,
         title: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
@@ -296,7 +276,7 @@ class _AdminConstatDetailScreenState extends State<AdminConstatDetailScreen> {
             Text(
               'Revue expert admin',
               style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                color: _textMuted,
+                color: AppColors.textMuted,
                 fontWeight: FontWeight.w600,
               ),
             ),
@@ -316,6 +296,8 @@ class _AdminConstatDetailScreenState extends State<AdminConstatDetailScreen> {
                 photoScans: _photoScans,
                 onApprove: _approveConstat,
                 isApproving: _approving,
+                onReject: _showRejectDialog,
+                isRejecting: _rejecting,
               ),
       ),
     );
@@ -328,12 +310,16 @@ class _DetailBody extends StatelessWidget {
     required this.photoScans,
     required this.onApprove,
     required this.isApproving,
+    required this.onReject,
+    required this.isRejecting,
   });
 
   final Map<String, dynamic> data;
   final List<DocumentScan> photoScans;
   final VoidCallback onApprove;
   final bool isApproving;
+  final VoidCallback onReject;
+  final bool isRejecting;
 
   @override
   Widget build(BuildContext context) {
@@ -368,6 +354,7 @@ class _DetailBody extends StatelessWidget {
             approvalStatus: approvalStatus,
             acceptedAt: acceptedAt,
             adminReviewStatus: data['adminReviewStatus'] as String?,
+            adminReviewComment: data['adminReviewComment'] as String?,
           ),
           const SizedBox(height: 16),
           _ExpertCard(
@@ -399,7 +386,7 @@ class _DetailBody extends StatelessWidget {
             title: 'Conducteur A',
             subtitle: 'Initiateur du constat',
             icon: Icons.person_outline,
-            accent: _blue,
+            accent: AppColors.trustBlue,
             child: _DriverSection(
               driver: driverSnapshot,
               insurance: insuranceSnapshot,
@@ -411,7 +398,7 @@ class _DetailBody extends StatelessWidget {
             title: 'Conducteur B',
             subtitle: 'Deuxième partie',
             icon: Icons.person_add_alt_1_outlined,
-            accent: _green,
+            accent: AppColors.success,
             child: _DriverSection(
               driver: partyBDriverSnapshot,
               insurance: partyBInsuranceSnapshot,
@@ -430,7 +417,7 @@ class _DetailBody extends StatelessWidget {
           _ExpertCard(
             title: 'Photos des dégâts',
             icon: Icons.photo_library_outlined,
-            accent: _amber,
+            accent: AppColors.warning,
             child: _PhotosDamageSection(
               photoScans: photoScans,
               photoScanIds: photoScanIds,
@@ -440,14 +427,14 @@ class _DetailBody extends StatelessWidget {
           _ExpertCard(
             title: 'Analyse IA / Coût estimé',
             icon: Icons.analytics_outlined,
-            accent: _green,
+            accent: AppColors.success,
             child: _AnalysisCostSection(photoScans: photoScans),
           ),
           const SizedBox(height: 14),
           _ExpertCard(
             title: 'Décision admin',
             icon: Icons.verified_user_outlined,
-            accent: _blue,
+            accent: AppColors.trustBlue,
             child: _DecisionSection(
               approvalStatus: approvalStatus,
               requestedInsurance:
@@ -456,10 +443,13 @@ class _DetailBody extends StatelessWidget {
               ownerUid: data['ownerUid'] as String?,
               approverUid: data['approverUid'] as String?,
               adminReviewStatus: data['adminReviewStatus'] as String?,
+              adminReviewComment: data['adminReviewComment'] as String?,
               adminReviewedAt: _fmt(data['adminReviewedAt'] as String?),
               adminReviewedByUid: data['adminReviewedByUid'] as String?,
               onApprove: onApprove,
               isApproving: isApproving,
+              onReject: onReject,
+              isRejecting: isRejecting,
             ),
           ),
         ],
@@ -520,27 +510,30 @@ class _ReviewHeader extends StatelessWidget {
     required this.approvalStatus,
     required this.acceptedAt,
     required this.adminReviewStatus,
+    this.adminReviewComment,
   });
 
   final String referenceNumber;
   final String approvalStatus;
   final String acceptedAt;
   final String? adminReviewStatus;
+  final String? adminReviewComment;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final isAdminApproved = adminReviewStatus == 'approved';
+    final isAdminRejected = adminReviewStatus == 'rejected';
 
     return Container(
       padding: const EdgeInsets.all(22),
       decoration: BoxDecoration(
         color: Colors.white,
         borderRadius: BorderRadius.circular(28),
-        border: Border.all(color: _cardBorder),
+        border: Border.all(color: AppColors.border),
         boxShadow: [
           BoxShadow(
-            color: _navy.withValues(alpha: 0.06),
+            color: AppColors.midnightNavy.withValues(alpha: 0.06),
             blurRadius: 24,
             offset: const Offset(0, 14),
           ),
@@ -556,10 +549,13 @@ class _ReviewHeader extends StatelessWidget {
                 width: 48,
                 height: 48,
                 decoration: BoxDecoration(
-                  color: const Color(0xFFE9F1FF),
+                  color: AppColors.infoLight,
                   borderRadius: BorderRadius.circular(18),
                 ),
-                child: const Icon(Icons.policy_outlined, color: _blue),
+                child: const Icon(
+                  Icons.policy_outlined,
+                  color: AppColors.trustBlue,
+                ),
               ),
               const SizedBox(width: 14),
               Expanded(
@@ -569,7 +565,7 @@ class _ReviewHeader extends StatelessWidget {
                     Text(
                       referenceNumber,
                       style: theme.textTheme.titleLarge?.copyWith(
-                        color: _navy,
+                        color: AppColors.midnightNavy,
                         fontWeight: FontWeight.w900,
                       ),
                     ),
@@ -577,7 +573,7 @@ class _ReviewHeader extends StatelessWidget {
                     Text(
                       'Dossier accepté par les parties - revue finale',
                       style: theme.textTheme.bodyMedium?.copyWith(
-                        color: _textMuted,
+                        color: AppColors.textMuted,
                         fontWeight: FontWeight.w600,
                       ),
                     ),
@@ -593,21 +589,31 @@ class _ReviewHeader extends StatelessWidget {
             children: [
               _StatusPill(
                 label: approvalStatus,
-                color: _green,
-                background: const Color(0xFFEAF7F0),
+                color: AppColors.success,
+                background: AppColors.successLight,
               ),
               _StatusPill(
-                label: isAdminApproved ? 'Approuvé admin' : 'À vérifier',
-                color: isAdminApproved ? _green : _amber,
+                label: isAdminApproved
+                    ? 'Approuvé admin'
+                    : isAdminRejected
+                    ? 'Rejeté admin'
+                    : 'À vérifier',
+                color: isAdminApproved
+                    ? AppColors.success
+                    : isAdminRejected
+                    ? Colors.red
+                    : AppColors.warning,
                 background: isAdminApproved
-                    ? const Color(0xFFEAF7F0)
-                    : const Color(0xFFFFF6E5),
+                    ? AppColors.successLight
+                    : isAdminRejected
+                    ? AppColors.errorLight
+                    : AppColors.warningLight,
               ),
               if (acceptedAt != '--')
                 _StatusPill(
                   label: 'Accepté le $acceptedAt',
-                  color: _blue,
-                  background: const Color(0xFFE9F1FF),
+                  color: AppColors.trustBlue,
+                  background: AppColors.infoLight,
                 ),
             ],
           ),
@@ -623,7 +629,7 @@ class _ExpertCard extends StatelessWidget {
     required this.icon,
     required this.child,
     this.subtitle,
-    this.accent = _blue,
+    this.accent = AppColors.trustBlue,
   });
 
   final String title;
@@ -641,7 +647,7 @@ class _ExpertCard extends StatelessWidget {
       decoration: BoxDecoration(
         color: Colors.white,
         borderRadius: BorderRadius.circular(26),
-        border: Border.all(color: _cardBorder),
+        border: Border.all(color: AppColors.border),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -665,7 +671,7 @@ class _ExpertCard extends StatelessWidget {
                     Text(
                       title,
                       style: theme.textTheme.titleMedium?.copyWith(
-                        color: _navy,
+                        color: AppColors.midnightNavy,
                         fontWeight: FontWeight.w900,
                       ),
                     ),
@@ -674,7 +680,7 @@ class _ExpertCard extends StatelessWidget {
                       Text(
                         subtitle!,
                         style: theme.textTheme.bodySmall?.copyWith(
-                          color: _textMuted,
+                          color: AppColors.textMuted,
                           fontWeight: FontWeight.w600,
                         ),
                       ),
@@ -740,9 +746,9 @@ class _InfoTile extends StatelessWidget {
     return Container(
       padding: const EdgeInsets.all(12),
       decoration: BoxDecoration(
-        color: _pageBackground,
+        color: AppColors.background,
         borderRadius: BorderRadius.circular(18),
-        border: Border.all(color: _cardBorder),
+        border: Border.all(color: AppColors.border),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -750,7 +756,7 @@ class _InfoTile extends StatelessWidget {
           Text(
             row.label,
             style: theme.textTheme.labelMedium?.copyWith(
-              color: _textMuted,
+              color: AppColors.textMuted,
               fontWeight: FontWeight.w700,
             ),
           ),
@@ -758,7 +764,7 @@ class _InfoTile extends StatelessWidget {
           Text(
             row.value,
             style: theme.textTheme.bodyMedium?.copyWith(
-              color: _navy,
+              color: AppColors.midnightNavy,
               fontWeight: FontWeight.w700,
             ),
           ),
@@ -823,8 +829,16 @@ class _VehiclesSection extends StatelessWidget {
       builder: (context, constraints) {
         final isWide = constraints.maxWidth >= 620;
         final panels = [
-          _VehiclePanel(label: 'Véhicule A', vehicle: vehicleA, color: _blue),
-          _VehiclePanel(label: 'Véhicule B', vehicle: vehicleB, color: _green),
+          _VehiclePanel(
+            label: 'Véhicule A',
+            vehicle: vehicleA,
+            color: AppColors.trustBlue,
+          ),
+          _VehiclePanel(
+            label: 'Véhicule B',
+            vehicle: vehicleB,
+            color: AppColors.success,
+          ),
         ];
 
         if (isWide) {
@@ -864,9 +878,9 @@ class _VehiclePanel extends StatelessWidget {
     return Container(
       padding: const EdgeInsets.all(14),
       decoration: BoxDecoration(
-        color: _pageBackground,
+        color: AppColors.background,
         borderRadius: BorderRadius.circular(20),
-        border: Border.all(color: _cardBorder),
+        border: Border.all(color: AppColors.border),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -926,7 +940,7 @@ class _PhotosDamageSection extends StatelessWidget {
           Text(
             '${photoScans.length} photo(s) jointe(s)',
             style: theme.textTheme.bodyMedium?.copyWith(
-              color: _navy,
+              color: AppColors.midnightNavy,
               fontWeight: FontWeight.w800,
             ),
           ),
@@ -994,10 +1008,13 @@ class _DecisionSection extends StatelessWidget {
     required this.ownerUid,
     required this.approverUid,
     required this.adminReviewStatus,
+    this.adminReviewComment,
     required this.adminReviewedAt,
     required this.adminReviewedByUid,
     required this.onApprove,
     required this.isApproving,
+    required this.onReject,
+    required this.isRejecting,
   });
 
   final String approvalStatus;
@@ -1006,10 +1023,13 @@ class _DecisionSection extends StatelessWidget {
   final String? ownerUid;
   final String? approverUid;
   final String? adminReviewStatus;
+  final String? adminReviewComment;
   final String adminReviewedAt;
   final String? adminReviewedByUid;
   final VoidCallback onApprove;
   final bool isApproving;
+  final VoidCallback onReject;
+  final bool isRejecting;
 
   @override
   Widget build(BuildContext context) {
@@ -1024,17 +1044,18 @@ class _DecisionSection extends StatelessWidget {
               _DetailBody._read(requestedInsurance),
             ),
             _InfoRowData('Demande envoyée', requestedAt),
-            _InfoRowData('Owner UID', _DetailBody._read(ownerUid)),
-            _InfoRowData('Approver UID', _DetailBody._read(approverUid)),
           ],
         ),
         const SizedBox(height: 16),
         _AdminActionSection(
           adminReviewStatus: adminReviewStatus,
+          adminReviewComment: adminReviewComment,
           adminReviewedAt: adminReviewedAt,
           adminReviewedByUid: adminReviewedByUid,
           onApprove: onApprove,
           isApproving: isApproving,
+          onReject: onReject,
+          isRejecting: isRejecting,
         ),
       ],
     );
@@ -1044,103 +1065,205 @@ class _DecisionSection extends StatelessWidget {
 class _AdminActionSection extends StatelessWidget {
   const _AdminActionSection({
     required this.adminReviewStatus,
+    this.adminReviewComment,
     required this.adminReviewedAt,
     required this.adminReviewedByUid,
     required this.onApprove,
     required this.isApproving,
+    required this.onReject,
+    required this.isRejecting,
   });
 
   final String? adminReviewStatus;
+  final String? adminReviewComment;
   final String adminReviewedAt;
   final String? adminReviewedByUid;
   final VoidCallback onApprove;
   final bool isApproving;
+  final VoidCallback onReject;
+  final bool isRejecting;
 
   bool get _isApproved => adminReviewStatus == 'approved';
+  bool get _isRejected => adminReviewStatus == 'rejected';
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
 
     if (_isApproved) {
-      return Container(
-        padding: const EdgeInsets.all(16),
-        decoration: BoxDecoration(
-          color: const Color(0xFFEAF7F0),
-          borderRadius: BorderRadius.circular(22),
-          border: Border.all(color: _green.withValues(alpha: 0.22)),
-        ),
-        child: Row(
-          children: [
-            Container(
-              width: 42,
-              height: 42,
-              decoration: BoxDecoration(
-                color: Colors.white,
-                borderRadius: BorderRadius.circular(16),
-              ),
-              child: const Icon(Icons.verified_rounded, color: _green),
-            ),
-            const SizedBox(width: 12),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    'Constat approuvé',
-                    style: theme.textTheme.titleSmall?.copyWith(
-                      color: _green,
-                      fontWeight: FontWeight.w900,
-                    ),
-                  ),
-                  if (adminReviewedAt != '--')
-                    Text(
-                      'Approuvé le $adminReviewedAt',
-                      style: theme.textTheme.bodySmall?.copyWith(
-                        color: _green,
-                        fontWeight: FontWeight.w700,
-                      ),
-                    ),
-                  if (adminReviewedByUid != null &&
-                      adminReviewedByUid!.isNotEmpty)
-                    Text(
-                      'Par $adminReviewedByUid',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: theme.textTheme.bodySmall?.copyWith(
-                        color: _textMuted,
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
-                ],
-              ),
-            ),
-          ],
-        ),
+      return _DecisionBanner(
+        icon: Icons.verified_rounded,
+        color: AppColors.success,
+        background: AppColors.successLight,
+        title: 'Constat approuvé',
+        subtitle: adminReviewedAt != '--'
+            ? 'Approuvé le $adminReviewedAt'
+            : null,
+        byUid: adminReviewedByUid,
+        theme: theme,
       );
     }
 
-    return FilledButton.icon(
-      style: FilledButton.styleFrom(
-        backgroundColor: _navy,
-        foregroundColor: Colors.white,
-        padding: const EdgeInsets.symmetric(vertical: 17, horizontal: 18),
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
+    if (_isRejected) {
+      return _DecisionBanner(
+        icon: Icons.cancel_rounded,
+        color: Colors.red,
+        background: AppColors.errorLight,
+        title: 'Constat rejeté',
+        subtitle: adminReviewedAt != '--' ? 'Rejeté le $adminReviewedAt' : null,
+        byUid: adminReviewedByUid,
+        comment: adminReviewComment,
+        theme: theme,
+      );
+    }
+
+    // Pending decision — show both Approve and Reject buttons.
+    final busy = isApproving || isRejecting;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        FilledButton.icon(
+          style: FilledButton.styleFrom(
+            backgroundColor: AppColors.midnightNavy,
+            foregroundColor: Colors.white,
+            padding: const EdgeInsets.symmetric(vertical: 17, horizontal: 18),
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(18),
+            ),
+          ),
+          onPressed: busy ? null : onApprove,
+          icon: isApproving
+              ? const SizedBox(
+                  width: 18,
+                  height: 18,
+                  child: CircularProgressIndicator(
+                    strokeWidth: 2,
+                    color: Colors.white,
+                  ),
+                )
+              : const Icon(Icons.verified_outlined),
+          label: Text(
+            isApproving ? 'Approbation…' : 'Approuver le constat',
+            style: const TextStyle(fontWeight: FontWeight.w900, fontSize: 15),
+          ),
+        ),
+        const SizedBox(height: 10),
+        OutlinedButton.icon(
+          style: OutlinedButton.styleFrom(
+            foregroundColor: Colors.red,
+            side: const BorderSide(color: Colors.red),
+            padding: const EdgeInsets.symmetric(vertical: 17, horizontal: 18),
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(18),
+            ),
+          ),
+          onPressed: busy ? null : onReject,
+          icon: isRejecting
+              ? const SizedBox(
+                  width: 18,
+                  height: 18,
+                  child: CircularProgressIndicator(
+                    strokeWidth: 2,
+                    color: Colors.red,
+                  ),
+                )
+              : const Icon(Icons.cancel_outlined),
+          label: Text(
+            isRejecting ? 'Rejet…' : 'Rejeter le constat',
+            style: const TextStyle(fontWeight: FontWeight.w900, fontSize: 15),
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+class _DecisionBanner extends StatelessWidget {
+  const _DecisionBanner({
+    required this.icon,
+    required this.color,
+    required this.background,
+    required this.title,
+    required this.theme,
+    this.subtitle,
+    this.byUid,
+    this.comment,
+  });
+
+  final IconData icon;
+  final Color color;
+  final Color background;
+  final String title;
+  final String? subtitle;
+  final String? byUid;
+  final String? comment;
+  final ThemeData theme;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: background,
+        borderRadius: BorderRadius.circular(22),
+        border: Border.all(color: color.withValues(alpha: 0.22)),
       ),
-      onPressed: isApproving ? null : onApprove,
-      icon: isApproving
-          ? const SizedBox(
-              width: 18,
-              height: 18,
-              child: CircularProgressIndicator(
-                strokeWidth: 2,
-                color: Colors.white,
-              ),
-            )
-          : const Icon(Icons.verified_outlined),
-      label: Text(
-        isApproving ? 'Approbation en cours...' : 'Approuver le constat',
-        style: const TextStyle(fontWeight: FontWeight.w900, fontSize: 15),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Container(
+            width: 42,
+            height: 42,
+            decoration: BoxDecoration(
+              color: Colors.white,
+              borderRadius: BorderRadius.circular(16),
+            ),
+            child: Icon(icon, color: color),
+          ),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  title,
+                  style: theme.textTheme.titleSmall?.copyWith(
+                    color: color,
+                    fontWeight: FontWeight.w900,
+                  ),
+                ),
+                if (subtitle != null)
+                  Text(
+                    subtitle!,
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: color,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                if (byUid != null && byUid!.isNotEmpty)
+                  Text(
+                    'Par $byUid',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: AppColors.textMuted,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                if (comment != null && comment!.isNotEmpty) ...[
+                  const SizedBox(height: 6),
+                  Text(
+                    'Motif : $comment',
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: AppColors.textMuted,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ],
       ),
     );
   }
@@ -1161,15 +1284,17 @@ class _AdminPhotoThumbnail extends StatelessWidget {
       width: 104,
       height: 104,
       decoration: BoxDecoration(
-        color: _pageBackground,
+        color: AppColors.background,
         borderRadius: BorderRadius.circular(18),
-        border: Border.all(color: _cardBorder),
+        border: Border.all(color: AppColors.border),
       ),
       child: ClipRRect(
         borderRadius: BorderRadius.circular(17),
-        child: url != null && url.isNotEmpty
-            ? Image.network(
-                url,
+        child: scan.evidence != null
+            ? ConstatEvidenceImage(scan: scan)
+            : url != null && url.isNotEmpty
+            ? AuthAwareImage(
+                url: url,
                 fit: BoxFit.cover,
                 errorBuilder: (_, _, _) => const _PhotoPlaceholder(),
               )
@@ -1185,7 +1310,11 @@ class _PhotoPlaceholder extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return const Center(
-      child: Icon(Icons.broken_image_outlined, color: _textMuted, size: 30),
+      child: Icon(
+        Icons.broken_image_outlined,
+        color: AppColors.textMuted,
+        size: 30,
+      ),
     );
   }
 }
@@ -1210,7 +1339,7 @@ class _KeyValue extends StatelessWidget {
             child: Text(
               label,
               style: theme.textTheme.labelMedium?.copyWith(
-                color: _textMuted,
+                color: AppColors.textMuted,
                 fontWeight: FontWeight.w700,
               ),
             ),
@@ -1220,7 +1349,7 @@ class _KeyValue extends StatelessWidget {
             child: Text(
               value,
               style: theme.textTheme.bodyMedium?.copyWith(
-                color: _navy,
+                color: AppColors.midnightNavy,
                 fontWeight: FontWeight.w700,
               ),
             ),
@@ -1273,19 +1402,19 @@ class _MutedNotice extends StatelessWidget {
     return Container(
       padding: const EdgeInsets.all(14),
       decoration: BoxDecoration(
-        color: _pageBackground,
+        color: AppColors.background,
         borderRadius: BorderRadius.circular(18),
-        border: Border.all(color: _cardBorder),
+        border: Border.all(color: AppColors.border),
       ),
       child: Row(
         children: [
-          Icon(icon, size: 18, color: _textMuted),
+          Icon(icon, size: 18, color: AppColors.textMuted),
           const SizedBox(width: 10),
           Expanded(
             child: Text(
               text,
               style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                color: _textMuted,
+                color: AppColors.textMuted,
                 fontWeight: FontWeight.w600,
               ),
             ),
@@ -1314,7 +1443,7 @@ class _ErrorView extends StatelessWidget {
           decoration: BoxDecoration(
             color: Colors.white,
             borderRadius: BorderRadius.circular(26),
-            border: Border.all(color: _cardBorder),
+            border: Border.all(color: AppColors.border),
           ),
           child: Column(
             mainAxisSize: MainAxisSize.min,
@@ -1324,7 +1453,9 @@ class _ErrorView extends StatelessWidget {
               Text(
                 message,
                 textAlign: TextAlign.center,
-                style: theme.textTheme.bodyMedium?.copyWith(color: _navy),
+                style: theme.textTheme.bodyMedium?.copyWith(
+                  color: AppColors.midnightNavy,
+                ),
               ),
               const SizedBox(height: 22),
               FilledButton.icon(

@@ -1,0 +1,37 @@
+{
+  "name": "axiora-local-backend",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Local Fastify foundation for AXIORA DBAXIORA",
+  "main": "dist/server.js",
+  "scripts": {
+    "build": "tsc",
+    "start": "node dist/server.js",
+    "dev:flutter-isolated": "npm run build && node scripts/dev/flutter-isolated.mjs --execute-isolated",
+    "dev:flutter-e2e": "npm run build && node scripts/dev/flutter-e2e.mjs --execute-flutter-e2e",
+    "dev": "node --watch --experimental-strip-types src/server.ts",
+    "test": "npm run build && node --test dist/test/**/*.test.js",
+    "verify:auth-sql": "npm run build && node scripts/verify-auth-sql.mjs",
+    "verify:constats-sql": "npm run build && node scripts/verify-constats-sql.mjs",
+    "test:integration-safety": "node --test scripts/integration/safety.test.mjs",
+    "test:constats-isolated": "npm run build && node scripts/integration/run.mjs --execute-isolated",
+    "test:profiles-isolated": "npm run build && node scripts/integration/profile-capture.mjs --execute-isolated",
+    "test:profile-writes-isolated": "npm run build && node scripts/integration/profile-write.mjs --execute-isolated",
+    "test:primary-selection-isolated": "npm run build && node scripts/integration/primary-selection.mjs --execute-isolated"
+  },
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "dependencies": {
+    "argon2": "^0.45.2",
+    "dotenv": "^16.4.7",
+    "fastify": "^5.2.1",
+    "pg": "^8.13.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.5",
+    "@types/pg": "^8.11.10",
+    "typescript": "^5.7.3"
+  }
+}

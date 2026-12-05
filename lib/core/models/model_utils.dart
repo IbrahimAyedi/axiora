@@ -3,8 +3,19 @@
 const Object unset = Object();
 // t7awel value jeya mel json l DateTime
 DateTime? dateTimeFromJson(dynamic value) {
+  if (value is DateTime) return value;
   if (value is String && value.isNotEmpty) {
     return DateTime.tryParse(value);
+  }
+
+  // Firestore may return a Timestamp for older drafts even though the current
+  // mobile payload writes ISO-8601 strings. Keep this utility independent of
+  // cloud_firestore while accepting Timestamp-like values safely.
+  try {
+    final converted = value?.toDate();
+    if (converted is DateTime) return converted;
+  } catch (_) {
+    // Unsupported value type.
   }
 
   return null;

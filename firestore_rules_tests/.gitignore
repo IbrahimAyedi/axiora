@@ -1,0 +1,5 @@
+node_modules/
+*.log
+firebase-debug.*
+firestore-debug.*
+ui-debug.*

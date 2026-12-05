@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 // exception custom ki valeur importante mawjoudach fil env
 
@@ -13,6 +14,18 @@ class EnvConfigException implements Exception {
 // classe feha config mte3 environment
 //nest bech na9row values mel .env
 abstract final class EnvConfig {
+  static Map<String, String>? _mockValues;
+
+  @visibleForTesting
+  static void setMockValuesForTest(Map<String, String> values) {
+    _mockValues = values;
+  }
+
+  @visibleForTesting
+  static void clearMockValuesForTest() {
+    _mockValues = null;
+  }
+
   static Future<Map<String, String>>? _cachedValues;
   // tjib URL mte3 damage prediction API
   static Future<String> damagePredictUrl() async {
@@ -21,7 +34,7 @@ abstract final class EnvConfig {
 
     if (dartDefineValue.trim().isNotEmpty) return dartDefineValue.trim();
     // ken ma famech dart-define, nقرaw mel .env
-    final values = await _loadValues();
+    final values = await loadValues();
     // nakhdhou DAMAGE_PREDICT_URL mel .env
     final value = values['DAMAGE_PREDICT_URL']?.trim();
     // ken URL mawjoudach, narmi exception
@@ -37,7 +50,7 @@ abstract final class EnvConfig {
   static Future<double> damagePredictionConfidence() async {
     const defaultConfidence = 0.25;
     // na9row values mel .env
-    final values = await _loadValues();
+    final values = await loadValues();
     final rawValue = values['DAMAGE_PREDICT_CONF']?.trim();
     if (rawValue == null || rawValue.isEmpty) return defaultConfidence;
 
@@ -48,8 +61,43 @@ abstract final class EnvConfig {
     // nerj3ou confidence eli jeya mel .env
     return parsed;
   }
+
+  // tjib cloud name mte3 Cloudinary
+  static Future<String> cloudinaryCloudName() async {
+    const dartDefineValue = String.fromEnvironment('CLOUDINARY_CLOUD_NAME');
+    if (dartDefineValue.trim().isNotEmpty) return dartDefineValue.trim();
+
+    final values = await loadValues();
+    final value = values['CLOUDINARY_CLOUD_NAME']?.trim();
+
+    if (value == null || value.isEmpty) {
+      throw const EnvConfigException('Missing CLOUDINARY_CLOUD_NAME in .env.');
+    }
+
+    return value;
+  }
+
+  // tjib upload preset (unsigned) mte3 Cloudinary
+  static Future<String> cloudinaryUploadPreset() async {
+    const dartDefineValue = String.fromEnvironment('CLOUDINARY_UPLOAD_PRESET');
+    if (dartDefineValue.trim().isNotEmpty) return dartDefineValue.trim();
+
+    final values = await loadValues();
+    final value = values['CLOUDINARY_UPLOAD_PRESET']?.trim();
+
+    if (value == null || value.isEmpty) {
+      throw const EnvConfigException(
+        'Missing CLOUDINARY_UPLOAD_PRESET in .env.',
+      );
+    }
+
+    return value;
+  }
+
 // load values mel .env w cache-ihom bech ma n9rawch kol marra
-  static Future<Map<String, String>> _loadValues() {
+  static Future<Map<String, String>> loadValues() {
+    final mock = _mockValues;
+    if (mock != null) return Future.value(mock);
     return _cachedValues ??= _readEnvFile();
   }
 

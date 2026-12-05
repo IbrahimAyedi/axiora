@@ -11,7 +11,7 @@ class VehicleProfile {
     required this.verificationStatus,
     required this.createdAt,
     required this.updatedAt,
-      // assurance linked bel voiture
+    // assurance linked bel voiture
     this.insuranceProfileId,
     this.vin,
     this.brand,
@@ -19,6 +19,7 @@ class VehicleProfile {
     this.firstRegistrationDate,
     this.registrationDocumentScanId,
     this.color,
+    this.ownerName,
   });
 
   final String id;
@@ -29,9 +30,10 @@ class VehicleProfile {
   final String? brand;
   final String? model;
   final DateTime? firstRegistrationDate;
-    // scan id mte3 carte grise
+  // scan id mte3 carte grise
   final String? registrationDocumentScanId;
   final String? color;
+  final String? ownerName;
   final bool isPrimary;
   final ProfileVerificationStatus verificationStatus;
   final DateTime createdAt;
@@ -48,6 +50,7 @@ class VehicleProfile {
     Object? firstRegistrationDate = unset,
     Object? registrationDocumentScanId = unset,
     Object? color = unset,
+    Object? ownerName = unset,
     bool? isPrimary,
     ProfileVerificationStatus? verificationStatus,
     DateTime? createdAt,
@@ -70,6 +73,9 @@ class VehicleProfile {
           ? this.registrationDocumentScanId
           : registrationDocumentScanId as String?,
       color: identical(color, unset) ? this.color : color as String?,
+      ownerName: identical(ownerName, unset)
+          ? this.ownerName
+          : ownerName as String?,
       isPrimary: isPrimary ?? this.isPrimary,
       verificationStatus: verificationStatus ?? this.verificationStatus,
       createdAt: createdAt ?? this.createdAt,
@@ -89,6 +95,7 @@ class VehicleProfile {
       firstRegistrationDate: dateTimeFromJson(json['firstRegistrationDate']),
       registrationDocumentScanId: json['registrationDocumentScanId'] as String?,
       color: json['color'] as String?,
+      ownerName: json['ownerName'] as String?,
       isPrimary: json['isPrimary'] as bool? ?? false,
       verificationStatus: ProfileVerificationStatus.fromValue(
         json['verificationStatus'] as String?,
@@ -110,6 +117,7 @@ class VehicleProfile {
       'firstRegistrationDate': firstRegistrationDate?.toIso8601String(),
       'registrationDocumentScanId': registrationDocumentScanId,
       'color': color,
+      if (ownerName != null) 'ownerName': ownerName,
       'isPrimary': isPrimary,
       'verificationStatus': verificationStatus.value,
       'createdAt': createdAt.toIso8601String(),

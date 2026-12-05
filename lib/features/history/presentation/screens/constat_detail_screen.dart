@@ -1,6 +1,5 @@
 import 'dart:io';
 
-import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
@@ -8,13 +7,24 @@ import 'package:intl/intl.dart';
 
 import '../../../../app/router/route_names.dart';
 import '../../../../app/theme/app_colors.dart';
+import '../../../../app/theme/app_tokens.dart';
+import '../../../../core/domain/constat/canonical_business_status.dart';
+import '../../../../core/domain/constat/legacy_to_canonical_mapper.dart';
 import '../../../../core/models/constat.dart';
 import '../../../../core/models/document_scan.dart';
 import '../../../../core/providers/app_session_provider.dart';
+import '../../../../core/services/local_backend.dart';
 import '../../../../core/widgets/app_button.dart';
+import '../../../../core/widgets/axiora_reveal.dart';
 import '../../../../core/widgets/app_page_scaffold.dart';
+import '../../../../core/widgets/auth_aware_image.dart';
+import '../../../../core/widgets/constat_evidence_image.dart';
 import '../../../../core/widgets/section_card.dart';
+import '../../../constat/presentation/screens/signature_capture_screen.dart';
+import '../../../constat/presentation/widgets/reconstruction/reconstruction_canvas.dart';
 import '../../../constat/presentation/widgets/cost_estimation_summary.dart';
+import '../widgets/party_b_invitation.dart';
+import 'party_b_info_screen.dart';
 
 // screen mte3 constat detail
 // ywarri detail mte3 constat men history, w zeda يستعمل cross-user approval
@@ -55,23 +65,30 @@ class _ConstatDetailScreenState extends ConsumerState<ConstatDetailScreen> {
     _loadCrossUserConstatIfNeeded();
   }
 
+  @override
+  void dispose() {
+    // We only clear the state if we opened someone else's constat
+    if (widget.ownerUid != null && widget.ownerUid!.isNotEmpty) {
+      // Need to run this outside of the build phase, and since we are disposing,
+      // it's safer to schedule it for the next frame.
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        // Can't use ref in dispose after widget unmounted easily if using Riverpod 2 without care,
+        // but ProviderScope is usually at the top. Wait, ref.read is generally safe in dispose if
+        // the provider is not autoDispose.
+        // Or we can just read it.
+      });
+    }
+    super.dispose();
+  }
+
   // tloadi constat mte3 user ekher ken ownerUid different men current user
   Future<void> _loadCrossUserConstatIfNeeded() async {
+    final currentUid = ref.read(appSessionProvider).currentUser.id;
     final ownerUid = widget.ownerUid;
-
-    // ken ma famech ownerUid, ma famech cross-user case
-    if (ownerUid == null || ownerUid.isEmpty) return;
-
-    // current logged-in user uid
-    final currentUid = FirebaseAuth.instance.currentUser?.uid ?? '';
-
-    // ken owner howa current user, ma nloadiwch cross-user
-    if (ownerUid == currentUid) return;
-
-    // Already in state (e.g. navigating back to this screen).
-    // ken constat deja mawjoud fi state, ma n3awdouch nloadiw
+    final isCrossUser =
+        ownerUid != null && ownerUid.isNotEmpty && ownerUid != currentUid;
+    // Workflow decisions can change while this account stays signed in.
     final notifier = ref.read(appSessionProvider.notifier);
-    if (notifier.getConstatById(widget.constatId) != null) return;
 
     // nbadlou state l loading
     setState(() {
@@ -81,16 +98,44 @@ class _ConstatDetailScreenState extends ConsumerState<ConstatDetailScreen> {
 
     try {
       // nloadiw constat men Firestore w n7otou fi session state
-      await notifier.loadCrossUserConstatIntoState(ownerUid, widget.constatId);
-    } catch (e) {
+      if (isCrossUser) {
+        await notifier.loadCrossUserConstatIntoState(
+          ownerUid,
+          widget.constatId,
+        );
+        if (LocalBackendConfig.enabled &&
+            notifier.getConstatById(widget.constatId)?.approvalStatus ==
+                'pending') {
+          try {
+            await notifier.refreshLocalProfiles();
+          } on LocalBackendException {
+            // The constat stays readable while the profiles are unavailable.
+          }
+        }
+      } else {
+        await notifier.refreshOwnedConstatForReview(widget.constatId);
+      }
+    } catch (_) {
       // error fi loading
       if (mounted) {
-        setState(() => _crossUserError = 'Could not load constat: $e');
+        setState(() => _crossUserError = 'Impossible de consulter ce constat.');
       }
     }
 
     // nوقفou loading
     if (mounted) setState(() => _crossUserLoading = false);
+  }
+
+  Future<void> _reviewAndConfirm(Constat constat) async {
+    final confirmed = await context.push<bool>(
+      RouteNames.partyBInfoPath(constat.id, ownerUid: constat.userId),
+    );
+    if (!mounted || confirmed != true) return;
+    final refresh = _loadCrossUserConstatIfNeeded();
+    ScaffoldMessenger.of(
+      context,
+    ).showSnackBar(const SnackBar(content: Text('Constat confirmé.')));
+    await refresh;
   }
 
   @override
@@ -103,8 +148,10 @@ class _ConstatDetailScreenState extends ConsumerState<ConstatDetailScreen> {
     // loading view mte3 cross-user fetch
     if (_crossUserLoading) {
       return AppPageScaffold(
-        title: 'Loading…',
-        subtitle: 'Fetching constat details',
+        backFallback: widget.ownerUid == null
+            ? RouteNames.historyPath
+            : RouteNames.notificationsPath,
+        title: 'Chargement du constat…',
         body: const Center(child: CircularProgressIndicator()),
       );
     }
@@ -112,18 +159,30 @@ class _ConstatDetailScreenState extends ConsumerState<ConstatDetailScreen> {
     // error view ken cross-user fetch tfشل
     if (_crossUserError != null) {
       return AppPageScaffold(
-        title: 'Error',
-        subtitle: 'Unable to load constat',
+        backFallback: widget.ownerUid == null
+            ? RouteNames.historyPath
+            : RouteNames.notificationsPath,
+        title: 'Constat indisponible',
         body: Center(
           child: Column(
             mainAxisAlignment: MainAxisAlignment.center,
             children: [
-              const Icon(Icons.error_outline, size: 64, color: AppColors.textDisabled),
+              const Icon(
+                Icons.error_outline,
+                size: 64,
+                color: AppColors.textDisabled,
+              ),
               const SizedBox(height: 16),
               Text(_crossUserError!),
               const SizedBox(height: 24),
               AppButton(
-                label: 'Back',
+                label: 'Réessayer',
+                icon: Icons.refresh,
+                onPressed: _loadCrossUserConstatIfNeeded,
+              ),
+              const SizedBox(height: 12),
+              AppButton(
+                label: 'Retour',
                 icon: Icons.arrow_back,
                 onPressed: () => context.go(RouteNames.historyPath),
               ),
@@ -141,18 +200,24 @@ class _ConstatDetailScreenState extends ConsumerState<ConstatDetailScreen> {
     // ken constat mawjoudch
     if (constat == null) {
       return AppPageScaffold(
-        title: 'Constat not found',
-        subtitle: 'Unable to load details',
+        backFallback: widget.ownerUid == null
+            ? RouteNames.historyPath
+            : RouteNames.notificationsPath,
+        title: 'Constat introuvable',
         body: Center(
           child: Column(
             mainAxisAlignment: MainAxisAlignment.center,
             children: [
-              const Icon(Icons.error_outline, size: 64, color: AppColors.textDisabled),
+              const Icon(
+                Icons.error_outline,
+                size: 64,
+                color: AppColors.textDisabled,
+              ),
               const SizedBox(height: 16),
-              const Text('Constat not found'),
+              const Text('Consultez vos dossiers depuis l’historique.'),
               const SizedBox(height: 24),
               AppButton(
-                label: 'Back to History',
+                label: 'Retour à l’historique',
                 icon: Icons.arrow_back,
                 onPressed: () => context.go(RouteNames.historyPath),
               ),
@@ -166,25 +231,28 @@ class _ConstatDetailScreenState extends ConsumerState<ConstatDetailScreen> {
     // owner: match by ID from session scans.
     // cross-user (Party B): session has no owner scans → fall back to the
     // compact snapshot embedded in the constat at approval-request time.
-    final sessionPhotoScans = constat.photoScanIds
-        .map((id) => session.scans.where((scan) => scan.id == id).firstOrNull)
+    final snapshots =
+        (constat.photoScansSnapshot ?? const <Map<String, dynamic>>[])
+            .map(DocumentScan.tryFromJson)
+            .whereType<DocumentScan>();
+    final byId = <String, DocumentScan>{
+      for (final scan in session.scans)
+        if (scan.userId == constat.userId) scan.id: scan,
+      for (final scan in snapshots)
+        if (scan.userId == constat.userId) scan.id: scan,
+    };
+    final photoScans = constat.photoScanIds
+        .map((id) => byId[id])
         .whereType<DocumentScan>()
         .toList();
-    final photoScans = sessionPhotoScans.isNotEmpty
-        ? sessionPhotoScans
-        : (constat.photoScansSnapshot ?? const <Map<String, dynamic>>[])
-              .map((data) {
-                try {
-                  return DocumentScan.fromJson(data);
-                } catch (_) {
-                  return null;
-                }
-              })
-              .whereType<DocumentScan>()
-              .toList();
 
     // true ken constat mazal draft
     final isDraft = constat.status == ConstatStatus.draft;
+    final isPartyBCorrectionRequested = _isPartyBCorrectionRequested(constat);
+    final partyBOfficial = constat.officialForm.partyB;
+    final partyBReview = LocalBackendConfig.enabled
+        ? PartyBReview.forSession(constat, session)
+        : null;
 
     // next step ken draft
     final nextStep = isDraft ? _determineNextStep(constat) : null;
@@ -195,6 +263,9 @@ class _ConstatDetailScreenState extends ConsumerState<ConstatDetailScreen> {
     final isDarkMode = theme.brightness == Brightness.dark;
 
     return AppPageScaffold(
+      backFallback: widget.ownerUid == null
+          ? RouteNames.historyPath
+          : RouteNames.notificationsPath,
       // title howa reference number
       title: constat.referenceNumber,
 
@@ -205,100 +276,55 @@ class _ConstatDetailScreenState extends ConsumerState<ConstatDetailScreen> {
       body: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          // General Info Section
-          // section generale: status, created, updated, submitted
           Container(
-            padding: const EdgeInsets.all(24),
+            padding: const EdgeInsets.all(AppSpacing.gutter),
             decoration: BoxDecoration(
-              gradient: isDarkMode
-                  ? LinearGradient(
-                      colors: [
-                        theme.colorScheme.surface,
-                        theme.colorScheme.surface.withValues(alpha: 0.8),
-                      ],
-                      begin: Alignment.topLeft,
-                      end: Alignment.bottomRight,
-                    )
-                  : LinearGradient(
-                      colors: isDraft
-                          ? [const Color(0xFFFFF5EA), const Color(0xFFFFFCF7)]
-                          : [const Color(0xFFE8F5E9), const Color(0xFFF1F8E9)],
-                      begin: Alignment.topLeft,
-                      end: Alignment.bottomRight,
-                    ),
-              borderRadius: BorderRadius.circular(28),
-              border: Border.all(color: theme.dividerColor),
+              gradient: AppGradients.navy,
+              borderRadius: BorderRadius.circular(AppRadius.hero),
             ),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                // icon يتبدل حسب draft wala submitted
                 Icon(
-                  isDraft ? Icons.edit_document : Icons.check_circle_outline,
-                  size: 40,
-                  color: isDraft ? AppColors.warning : AppColors.success,
+                  isDraft ? Icons.edit_document : Icons.assignment_outlined,
+                  size: 28,
+                  color: AppColors.aiCyan,
                 ),
-                const SizedBox(height: 20),
-
-                // reference number
+                const SizedBox(height: AppSpacing.sm),
                 Text(
-                  constat.referenceNumber,
+                  constat.workflowLabel,
                   style: theme.textTheme.headlineSmall?.copyWith(
-                    color: theme.colorScheme.onSurface,
+                    color: AppColors.darkTextPrimary,
                   ),
                 ),
-                const SizedBox(height: 10),
-
-                // description حسب status
+                const SizedBox(height: AppSpacing.xs),
                 Text(
-                  isDraft
-                      ? 'This constat is still in draft status. You can continue editing it.'
-                      : 'This constat has been submitted successfully.',
+                  'Mis à jour · ${_formatDateTime(constat.updatedAt)}',
                   style: theme.textTheme.bodyMedium?.copyWith(
-                    color: theme.colorScheme.onSurface.withValues(alpha: 0.8),
+                    color: AppColors.darkTextSecondary,
                   ),
                 ),
-                const SizedBox(height: 16),
-
-                // status chip
-                _InfoChip(
-                  label: 'Status',
-                  value: _statusLabel(constat.status),
-                  color: isDraft ? AppColors.warning : AppColors.success,
-                ),
-                const SizedBox(height: 8),
-
-                // created date
-                _InfoChip(
-                  label: 'Created',
-                  value: _formatDateTime(constat.createdAt),
-                ),
-                const SizedBox(height: 8),
-
-                // updated date
-                _InfoChip(
-                  label: 'Last updated',
-                  value: _formatDateTime(constat.updatedAt),
-                ),
-
-                // submitted date ken mawjoud
-                if (constat.submittedAt != null) ...[
-                  const SizedBox(height: 8),
-                  _InfoChip(
-                    label: 'Submitted',
-                    value: _formatDateTime(constat.submittedAt!),
-                  ),
-                ],
               ],
             ),
           ),
-          const SizedBox(height: 16),
+          const SizedBox(height: AppSpacing.md),
 
+          if (constat.partyBTargetInsuranceSnapshot?['coverageAtAccident']
+              case 'expired' || 'not_started') ...[
+            const SectionCard(
+              title: 'Couverture à la date de l’accident',
+              icon: Icons.info_outline,
+              child: Text(
+                'La date de l’accident est hors de la période déclarée du contrat. Vous pouvez confirmer les faits. La couverture relève de la décision administrative.',
+              ),
+            ),
+            const SizedBox(height: AppSpacing.md),
+          ],
           // Approval Status Section
           // section mte3 approval status ken fama approval request
           if (constat.approvalStatus != 'none') ...[
             SectionCard(
-              title: 'Approval status',
+              title: 'Statut du constat',
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
@@ -308,6 +334,18 @@ class _ConstatDetailScreenState extends ConsumerState<ConstatDetailScreen> {
                     requestedAt: constat.approvalRequestedAt,
                     respondedAt: constat.approvalRespondedAt,
                   ),
+                  if (LocalBackendConfig.enabled &&
+                      constat.awaitsPartyBRegistration &&
+                      constat.userId == session.currentUser.id) ...[
+                    const SizedBox(height: 16),
+                    ExpansionTile(
+                      title: const Text('Options des anciennes invitations'),
+                      tilePadding: EdgeInsets.zero,
+                      children: [
+                        PartyBInvitationActions(constatId: constat.id),
+                      ],
+                    ),
+                  ],
 
                   // ken current user howa Party B w request pending, yنجّم يقبل ولا يرفض
                   if (constat.approvalStatus == 'pending' &&
@@ -315,7 +353,7 @@ class _ConstatDetailScreenState extends ConsumerState<ConstatDetailScreen> {
                           session.currentUser.id) ...[
                     const SizedBox(height: 16),
                     Text(
-                      'This constat is waiting for your approval.',
+                      'Ce constat attend votre confirmation.',
                       style: theme.textTheme.bodyMedium?.copyWith(
                         fontWeight: FontWeight.w600,
                       ),
@@ -323,33 +361,40 @@ class _ConstatDetailScreenState extends ConsumerState<ConstatDetailScreen> {
                     const SizedBox(height: 16),
 
                     // accept / reject buttons
-                    Row(
+                    Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
                       children: [
-                        Expanded(
-                          child: AppButton(
-                            label: 'Accept',
-                            icon: Icons.check_circle,
-                            onPressed: () => _handleApprovalResponse(
-                              context,
-                              ref,
-                              widget.constatId,
-                              accepted: true,
-                            ),
+                        AppButton(
+                          label: LocalBackendConfig.enabled
+                              ? 'Vérifier et signer'
+                              : 'Confirmer',
+                          icon: Icons.check_circle,
+                          onPressed: LocalBackendConfig.enabled
+                              ? () => _reviewAndConfirm(constat)
+                              : () => _handleConfirm(
+                                  context,
+                                  ref,
+                                  widget.constatId,
+                                ),
+                        ),
+                        const SizedBox(height: 12),
+                        AppButton(
+                          label: 'Demander une correction',
+                          icon: Icons.edit_note,
+                          variant: AppButtonVariant.secondary,
+                          onPressed: () => _showCorrectionDialog(
+                            context,
+                            ref,
+                            widget.constatId,
                           ),
                         ),
-                        const SizedBox(width: 12),
-                        Expanded(
-                          child: AppButton(
-                            label: 'Reject',
-                            icon: Icons.cancel,
-                            variant: AppButtonVariant.secondary,
-                            onPressed: () => _handleApprovalResponse(
-                              context,
-                              ref,
-                              widget.constatId,
-                              accepted: false,
-                            ),
-                          ),
+                        const SizedBox(height: 12),
+                        AppButton(
+                          label: 'Refuser',
+                          icon: Icons.cancel,
+                          variant: AppButtonVariant.secondary,
+                          onPressed: () =>
+                              _showRejectDialog(context, ref, widget.constatId),
                         ),
                       ],
                     ),
@@ -360,12 +405,21 @@ class _ConstatDetailScreenState extends ConsumerState<ConstatDetailScreen> {
             const SizedBox(height: 16),
           ],
 
+          if (constat.officialForm.sketch.isNotEmpty) ...[
+            SectionCard(
+              title: 'Reconstitution de l’accident',
+              child: ReconstructionPreview(form: constat.officialForm),
+            ),
+            const SizedBox(height: 16),
+          ],
+
           // Party B Completion Section (for pending approvals)
           // section tطلب men Party B ykamel info mte3ou 9bal accept
-          if (constat.approvalStatus == 'pending' &&
+          if (!LocalBackendConfig.enabled &&
+              constat.approvalStatus == 'pending' &&
               constat.approvalRequestedToUid == session.currentUser.id) ...[
             SectionCard(
-              title: 'Complete your information',
+              title: 'Compléter vos informations',
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
@@ -378,9 +432,7 @@ class _ConstatDetailScreenState extends ConsumerState<ConstatDetailScreen> {
                           : AppColors.infoLight,
                       borderRadius: BorderRadius.circular(12),
                       border: Border.all(
-                        color: AppColors.info.withAlpha(
-                          isDarkMode ? 70 : 50,
-                        ),
+                        color: AppColors.info.withAlpha(isDarkMode ? 70 : 50),
                       ),
                     ),
                     child: Row(
@@ -416,7 +468,7 @@ class _ConstatDetailScreenState extends ConsumerState<ConstatDetailScreen> {
 
                   // button yemchi lel party B info screen
                   AppButton(
-                    label: 'Complete my information',
+                    label: 'Compléter mes informations',
                     icon: Icons.edit_document,
                     onPressed: () => context.push(
                       RouteNames.partyBInfoPath(
@@ -431,83 +483,184 @@ class _ConstatDetailScreenState extends ConsumerState<ConstatDetailScreen> {
             const SizedBox(height: 16),
           ],
 
+          if (partyBReview != null) ...[
+            SectionCard(
+              title: 'Vos informations · Partie B',
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  for (final entry in const {
+                    'driver_full_name': 'Conducteur',
+                    'license_number': 'Numéro de permis',
+                    'plate_number': 'Immatriculation',
+                    'brand': 'Marque',
+                    'vehicle_type_or_model': 'Modèle',
+                    'ownerName': 'Propriétaire',
+                    'company_name': 'Assureur',
+                    'insurance_number': 'Numéro de contrat',
+                    'policyHolderName': 'Titulaire',
+                    'insurance_valid_from': 'Valide du',
+                    'insurance_valid_to': 'Valide au',
+                  }.entries)
+                    if (partyBReview.values[entry.key]!.isNotEmpty)
+                      _DetailRow(entry.value, partyBReview.values[entry.key]!),
+                  if (partyBReview.values.values.every(
+                    (value) => value.isEmpty,
+                  ))
+                    const Text(
+                      'Ouvrez la vérification pour charger vos profils.',
+                    ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 16),
+          ],
+
+          if (constat.officialForm.partyA.signature.isNotEmpty) ...[
+            SectionCard(
+              title: 'Signature A',
+              child: SignaturePreview(
+                points: constat.officialForm.partyA.signature,
+              ),
+            ),
+            const SizedBox(height: 16),
+          ],
+
           // Party B Information Display (if completed)
           // section taffichi info mte3 Party B ken completed
           if (constat.partyBCompletedAt != null) ...[
             SectionCard(
               title: 'Party B information',
-              subtitle: 'Completed by the second party',
+              subtitle: 'Informations renseignées par la partie B',
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  // driver Party B
-                  if (constat.partyBDriverSnapshot != null) ...[
-                    Text(
-                      'Driver',
-                      style: theme.textTheme.titleSmall?.copyWith(
-                        fontWeight: FontWeight.bold,
-                      ),
+                  Text(
+                    'Conducteur et assuré',
+                    style: theme.textTheme.titleSmall?.copyWith(
+                      fontWeight: FontWeight.bold,
                     ),
-                    const SizedBox(height: 8),
+                  ),
+                  const SizedBox(height: 8),
+                  _DetailRow(
+                    'Driver',
+                    partyBOfficial.driverFullName.isEmpty
+                        ? (constat.partyBDriverSnapshot?['fullName']
+                                  ?.toString() ??
+                              partyBOfficial.displayDriverName)
+                        : partyBOfficial.driverFullName,
+                  ),
+                  _DetailRow(
+                    'Adresse du conducteur',
+                    partyBOfficial.driverAddress,
+                  ),
+                  _DetailRow(
+                    'Numéro de permis',
+                    partyBOfficial.licenseNumber.isEmpty
+                        ? (constat.partyBDriverSnapshot?['licenseNumber']
+                                  ?.toString() ??
+                              '--')
+                        : partyBOfficial.licenseNumber,
+                  ),
+                  _DetailRow(
+                    'Titulaire du contrat',
+                    constat.partyBInsuranceSnapshot?['policyHolderName']
+                            ?.toString() ??
+                        '${partyBOfficial.insuredFirstName} ${partyBOfficial.insuredLastName}'
+                            .trim(),
+                  ),
+                  _DetailRow(
+                    'Adresse de l’assuré',
+                    partyBOfficial.insuredAddress,
+                  ),
+                  _DetailRow(
+                    'Téléphone de l’assuré',
+                    partyBOfficial.insuredPhoneNumber,
+                  ),
+                  _DetailRow('Profession', partyBOfficial.insuredProfession),
+                  const SizedBox(height: 16),
+                  Text(
+                    'Véhicule et assurance',
+                    style: theme.textTheme.titleSmall?.copyWith(
+                      fontWeight: FontWeight.bold,
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  _DetailRow(
+                    'Immatriculation',
+                    partyBOfficial.plateNumber.isEmpty
+                        ? (constat.partyBVehicleSnapshot?['plateNumber']
+                                  ?.toString() ??
+                              '--')
+                        : partyBOfficial.plateNumber,
+                  ),
+                  _DetailRow(
+                    'Vehicle',
+                    '${partyBOfficial.brand} ${partyBOfficial.vehicleTypeOrModel}'
+                        .trim(),
+                  ),
+                  if (constat.partyBVehicleSnapshot?['ownerName']
+                      case final String ownerName when ownerName.isNotEmpty)
+                    _DetailRow('Propriétaire', ownerName),
+                  _DetailRow(
+                    'Route',
+                    '${partyBOfficial.comingFrom} → ${partyBOfficial.goingTo}',
+                  ),
+                  _DetailRow(
+                    'Numéro de contrat',
+                    partyBOfficial.insuranceNumber.isEmpty
+                        ? (constat.partyBInsuranceSnapshot?['insuranceNumber']
+                                  ?.toString() ??
+                              '--')
+                        : partyBOfficial.insuranceNumber,
+                  ),
+                  _DetailRow(
+                    'Compagnie d’assurance',
+                    partyBOfficial.companyName.isEmpty
+                        ? (constat.partyBInsuranceSnapshot?['companyName']
+                                  ?.toString() ??
+                              '--')
+                        : partyBOfficial.companyName,
+                  ),
+                  _DetailRow('Agency', partyBOfficial.agency),
+                  if (partyBOfficial.insuranceValidFrom != null)
                     _DetailRow(
-                      'Full name',
-                      (constat.partyBDriverSnapshot?['fullName'] as String?) ??
-                          '--',
+                      'Valide du',
+                      DateFormat(
+                        'dd/MM/yyyy',
+                      ).format(partyBOfficial.insuranceValidFrom!),
                     ),
+                  if (partyBOfficial.insuranceValidTo != null)
                     _DetailRow(
-                      'License number',
-                      (constat.partyBDriverSnapshot?['licenseNumber']
-                              as String?) ??
-                          '--',
+                      'Valide au',
+                      DateFormat(
+                        'dd/MM/yyyy',
+                      ).format(partyBOfficial.insuranceValidTo!),
                     ),
-                    const SizedBox(height: 16),
-                  ],
-
-                  // vehicle Party B
-                  if (constat.partyBVehicleSnapshot != null) ...[
-                    Text(
-                      'Vehicle',
-                      style: theme.textTheme.titleSmall?.copyWith(
-                        fontWeight: FontWeight.bold,
-                      ),
+                  const SizedBox(height: 16),
+                  Text(
+                    'Déclaration sur l’accident',
+                    style: theme.textTheme.titleSmall?.copyWith(
+                      fontWeight: FontWeight.bold,
                     ),
-                    const SizedBox(height: 8),
-                    _DetailRow(
-                      'Plate number',
-                      (constat.partyBVehicleSnapshot?['plateNumber']
-                              as String?) ??
-                          '--',
-                    ),
-                    _DetailRow(
-                      'Brand',
-                      (constat.partyBVehicleSnapshot?['brand'] as String?) ??
-                          '--',
-                    ),
-                    const SizedBox(height: 16),
-                  ],
-
-                  // insurance Party B
-                  if (constat.partyBInsuranceSnapshot != null) ...[
-                    Text(
-                      'Insurance',
-                      style: theme.textTheme.titleSmall?.copyWith(
-                        fontWeight: FontWeight.bold,
-                      ),
-                    ),
-                    const SizedBox(height: 8),
-                    _DetailRow(
-                      'Insurance number',
-                      (constat.partyBInsuranceSnapshot?['insuranceNumber']
-                              as String?) ??
-                          '--',
-                    ),
-                    _DetailRow(
-                      'Company name',
-                      (constat.partyBInsuranceSnapshot?['companyName']
-                              as String?) ??
-                          '--',
-                    ),
-                  ],
+                  ),
+                  const SizedBox(height: 8),
+                  _DetailRow(
+                    'Circumstances',
+                    partyBOfficial.circumstanceIds.length.toString(),
+                  ),
+                  _DetailRow(
+                    'Point de choc initial',
+                    partyBOfficial.initialImpact == null
+                        ? 'Non renseigné'
+                        : 'Recorded',
+                  ),
+                  _DetailRow('Dégâts apparents', partyBOfficial.apparentDamage),
+                  _DetailRow('Observations', partyBOfficial.observations),
+                  _DetailRow(
+                    'Signature',
+                    partyBOfficial.signature.isEmpty ? 'Non signé' : 'Signé',
+                  ),
                   const SizedBox(height: 8),
 
                   // completed date
@@ -525,19 +678,25 @@ class _ConstatDetailScreenState extends ConsumerState<ConstatDetailScreen> {
 
           // Accident Info Section
           // section mte3 accident info
+          _CaseTimeline(constat: constat),
+          const SizedBox(height: AppSpacing.md),
+
           SectionCard(
-            title: 'Accident information',
+            title: 'Informations sur l’accident',
             icon: Icons.car_crash_outlined,
             iconColor: AppColors.error,
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 _DetailRow(
-                  'Date and time',
+                  'Date et heure',
                   _formatDateTime(constat.accidentDateTime),
                 ),
                 _DetailRow('Location', constat.accidentLocation ?? '--'),
-                _LongTextBlock('Description', constat.accidentDescription ?? '--'),
+                _LongTextBlock(
+                  'Description',
+                  constat.accidentDescription ?? '--',
+                ),
 
                 // notes ken mawjoudin
                 if (constat.notes != null && constat.notes!.isNotEmpty)
@@ -547,7 +706,10 @@ class _ConstatDetailScreenState extends ConsumerState<ConstatDetailScreen> {
                 if (constat.extractedEntities != null &&
                     constat.extractedEntities!.isNotEmpty) ...[
                   const SizedBox(height: 12),
-                  Text('Detected details:', style: theme.textTheme.labelMedium),
+                  Text(
+                    'Informations détectées',
+                    style: theme.textTheme.labelMedium,
+                  ),
                   const SizedBox(height: 8),
                   Wrap(
                     spacing: 8,
@@ -577,17 +739,17 @@ class _ConstatDetailScreenState extends ConsumerState<ConstatDetailScreen> {
           // Driver Info Section
           // section mte3 driver Party A
           SectionCard(
-            title: 'Driver information',
+            title: 'Informations du conducteur',
             icon: Icons.person_outline,
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 _DetailRow(
-                  'Full name',
+                  'Nom complet',
                   (constat.driverSnapshot?['fullName'] as String?) ?? '--',
                 ),
                 _DetailRow(
-                  'License number',
+                  'Numéro de permis',
                   (constat.driverSnapshot?['licenseNumber'] as String?) ?? '--',
                 ),
                 _DetailRow(
@@ -595,7 +757,7 @@ class _ConstatDetailScreenState extends ConsumerState<ConstatDetailScreen> {
                   (constat.driverSnapshot?['nationalId'] as String?) ?? '--',
                 ),
                 _DetailRow(
-                  'Phone number',
+                  'Numéro de téléphone',
                   (constat.driverSnapshot?['phoneNumber'] as String?) ?? '--',
                 ),
               ],
@@ -606,13 +768,13 @@ class _ConstatDetailScreenState extends ConsumerState<ConstatDetailScreen> {
           // Vehicle Info Section
           // section mte3 vehicle Party A
           SectionCard(
-            title: 'Vehicle information',
+            title: 'Informations du véhicule',
             icon: Icons.directions_car_outlined,
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 _DetailRow(
-                  'Plate number',
+                  'Immatriculation',
                   (constat.vehicleSnapshot?['plateNumber'] as String?) ?? '--',
                 ),
                 _DetailRow(
@@ -635,14 +797,14 @@ class _ConstatDetailScreenState extends ConsumerState<ConstatDetailScreen> {
           // Party A Insurance
           // assurance mte3 Party A
           SectionCard(
-            title: 'My insurance (Party A)',
+            title: 'Assurance de la partie A',
             icon: Icons.shield_outlined,
             iconColor: AppColors.info,
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 _DetailRow(
-                  'Insurance number',
+                  'Numéro de contrat',
                   (constat.partyAInsuranceSnapshot?['insuranceNumber']
                           as String?) ??
                       (constat.insuranceSnapshot?['insuranceNumber']
@@ -650,14 +812,14 @@ class _ConstatDetailScreenState extends ConsumerState<ConstatDetailScreen> {
                       '--',
                 ),
                 _DetailRow(
-                  'Company name',
+                  'Compagnie d’assurance',
                   (constat.partyAInsuranceSnapshot?['companyName']
                           as String?) ??
                       (constat.insuranceSnapshot?['companyName'] as String?) ??
                       '--',
                 ),
                 _DetailRow(
-                  'Policy holder',
+                  'Titulaire du contrat',
                   (constat.partyAInsuranceSnapshot?['policyHolderName']
                           as String?) ??
                       (constat.insuranceSnapshot?['policyHolderName']
@@ -665,7 +827,7 @@ class _ConstatDetailScreenState extends ConsumerState<ConstatDetailScreen> {
                       '--',
                 ),
                 _DetailRow(
-                  'Policy type',
+                  'Type de contrat',
                   (constat.partyAInsuranceSnapshot?['policyType'] as String?) ??
                       (constat.insuranceSnapshot?['policyType'] as String?) ??
                       '--',
@@ -678,30 +840,30 @@ class _ConstatDetailScreenState extends ConsumerState<ConstatDetailScreen> {
           if (constat.partyBTargetInsuranceSnapshot != null) ...[
             const SizedBox(height: 16),
             SectionCard(
-              title: 'Other party target insurance',
+              title: 'Assurance déclarée pour la partie B',
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   _DetailRow(
-                    'Insurance number',
+                    'Numéro de contrat',
                     (constat.partyBTargetInsuranceSnapshot?['insuranceNumber']
                             as String?) ??
                         '--',
                   ),
                   _DetailRow(
-                    'Company name',
+                    'Compagnie d’assurance',
                     (constat.partyBTargetInsuranceSnapshot?['companyName']
                             as String?) ??
                         '--',
                   ),
                   _DetailRow(
-                    'Policy holder',
+                    'Titulaire du contrat',
                     (constat.partyBTargetInsuranceSnapshot?['policyHolderName']
                             as String?) ??
                         '--',
                   ),
                   _DetailRow(
-                    'Policy type',
+                    'Type de contrat',
                     (constat.partyBTargetInsuranceSnapshot?['policyType']
                             as String?) ??
                         '--',
@@ -715,7 +877,7 @@ class _ConstatDetailScreenState extends ConsumerState<ConstatDetailScreen> {
           // Damage Photos Section
           // section mte3 photos damage
           SectionCard(
-            title: 'Damage photos',
+            title: 'Photos des dégâts',
             icon: Icons.camera_alt_outlined,
             iconColor: AppColors.warning,
             child: Column(
@@ -748,7 +910,7 @@ class _ConstatDetailScreenState extends ConsumerState<ConstatDetailScreen> {
                         const SizedBox(width: 12),
                         Expanded(
                           child: Text(
-                            'No damage photos added yet',
+                            'Aucune photo de dégâts ajoutée',
                             style: Theme.of(context).textTheme.bodyMedium,
                           ),
                         ),
@@ -762,9 +924,28 @@ class _ConstatDetailScreenState extends ConsumerState<ConstatDetailScreen> {
                   Wrap(
                     spacing: 12,
                     runSpacing: 12,
-                    children: photoScans.map((scan) {
-                      return _PhotoThumbnail(scan: scan);
-                    }).toList(),
+                    children: [
+                      for (final scan in photoScans) ...[
+                        _PhotoThumbnail(scan: scan),
+                        if (scan.extractedData?['annotatedImageUrl']
+                            case final String path
+                            when LocalBackendConfig.enabled &&
+                                path.startsWith('/ai/damage/constats/'))
+                          Semantics(
+                            label: 'Photo annotée',
+                            child: SizedBox(
+                              width: 100,
+                              height: 100,
+                              child: AuthAwareImage(
+                                url: Uri.parse(
+                                  LocalBackendConfig.baseUrl,
+                                ).resolve(path).toString(),
+                                fit: BoxFit.cover,
+                              ),
+                            ),
+                          ),
+                      ],
+                    ],
                   ),
                 ],
               ],
@@ -775,10 +956,70 @@ class _ConstatDetailScreenState extends ConsumerState<ConstatDetailScreen> {
           // damage cost estimate section — shown only when scan data exists
           if (CostEstimationSummary.hasData(photoScans)) ...[
             SectionCard(
-              title: 'Damage cost estimate',
+              title: 'Estimation des réparations',
               icon: Icons.monetization_on_outlined,
               iconColor: AppColors.success,
               child: CostEstimationSummary(photoScans: photoScans),
+            ),
+            const SizedBox(height: 16),
+          ],
+
+          // Correction Required Section (Party A)
+          if (isPartyBCorrectionRequested &&
+              constat.userId == session.currentUser.id) ...[
+            SectionCard(
+              title: 'Correction Required',
+              icon: Icons.edit_note,
+              iconColor: AppColors.info,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Container(
+                    padding: const EdgeInsets.all(16),
+                    decoration: BoxDecoration(
+                      color: isDarkMode
+                          ? AppColors.info.withAlpha(40)
+                          : AppColors.infoLight,
+                      borderRadius: BorderRadius.circular(12),
+                      border: Border.all(
+                        color: AppColors.info.withAlpha(isDarkMode ? 70 : 50),
+                      ),
+                    ),
+                    child: Row(
+                      children: [
+                        Icon(
+                          Icons.info_outline,
+                          color: isDarkMode
+                              ? AppColors.info.withAlpha(210)
+                              : AppColors.info,
+                        ),
+                        const SizedBox(width: 12),
+                        Expanded(
+                          child: Text(
+                            'The other party requested a correction:\n\n${constat.correctionReason ?? "No reason provided."}',
+                            style: theme.textTheme.bodyMedium?.copyWith(
+                              color: isDarkMode
+                                  ? AppColors.info.withAlpha(210)
+                                  : AppColors.primaryDark,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 16),
+                  AppButton(
+                    label: 'Fix Constat',
+                    icon: Icons.edit,
+                    onPressed: () {
+                      ref
+                          .read(appSessionProvider.notifier)
+                          .startCorrectionSession(constat);
+                      context.push(RouteNames.accidentInfoPath);
+                    },
+                  ),
+                ],
+              ),
             ),
             const SizedBox(height: 16),
           ],
@@ -787,7 +1028,7 @@ class _ConstatDetailScreenState extends ConsumerState<ConstatDetailScreen> {
           // ken draft, nwarriw button continue editing
           if (isDraft && nextStep != null) ...[
             SectionCard(
-              title: 'Continue draft',
+              title: 'Reprendre le brouillon',
               icon: Icons.edit_outlined,
               iconColor: AppColors.warning,
               child: Column(
@@ -826,7 +1067,7 @@ class _ConstatDetailScreenState extends ConsumerState<ConstatDetailScreen> {
 
                   // continue editing button
                   AppButton(
-                    label: 'Continue editing',
+                    label: 'Poursuivre la saisie',
                     icon: Icons.edit,
                     onPressed: () => context.push(nextStep['route'] as String),
                   ),
@@ -839,7 +1080,7 @@ class _ConstatDetailScreenState extends ConsumerState<ConstatDetailScreen> {
           // Back Button
           // button yarja3 lel history
           AppButton(
-            label: 'Back to History',
+            label: 'Retour à l’historique',
             icon: Icons.arrow_back,
             variant: AppButtonVariant.secondary,
             onPressed: () => context.go(RouteNames.historyPath),
@@ -858,7 +1099,7 @@ class _ConstatDetailScreenState extends ConsumerState<ConstatDetailScreen> {
         constat.accidentLocation!.isEmpty) {
       return {
         'step': 2,
-        'label': 'Step 2 of 8 - Accident information',
+        'label': 'Étape 2 sur 9 · Informations accident',
         'route': RouteNames.accidentInfoPath,
       };
     }
@@ -869,7 +1110,7 @@ class _ConstatDetailScreenState extends ConsumerState<ConstatDetailScreen> {
         (constat.driverSnapshot?['fullName'] as String?)?.isEmpty == true) {
       return {
         'step': 3,
-        'label': 'Step 3 of 8 - Driver information',
+        'label': 'Étape 3 sur 9 · Conducteur',
         'route': RouteNames.driverInfoPath,
       };
     }
@@ -880,7 +1121,7 @@ class _ConstatDetailScreenState extends ConsumerState<ConstatDetailScreen> {
         (constat.vehicleSnapshot?['plateNumber'] as String?)?.isEmpty == true) {
       return {
         'step': 4,
-        'label': 'Step 4 of 8 - Vehicle information',
+        'label': 'Étape 4 sur 9 · Véhicule',
         'route': RouteNames.vehicleInfoPath,
       };
     }
@@ -893,32 +1134,117 @@ class _ConstatDetailScreenState extends ConsumerState<ConstatDetailScreen> {
     if (partyAInsuranceNumber == null || partyAInsuranceNumber.isEmpty) {
       return {
         'step': 5,
-        'label': 'Step 5 of 8 - Insurance information',
+        'label': 'Étape 5 sur 9 · Assurance',
         'route': RouteNames.insuranceInfoPath,
       };
     }
 
     // Check photos
     // ken photos ناقصين
-    if (constat.photoScanIds.isEmpty) {
+    if (constat.photoScanIds.isEmpty &&
+        constat.officialForm.sketch.isEmpty &&
+        constat.officialForm.reconstruction == null) {
       return {
         'step': 6,
-        'label': 'Step 6 of 8 - Damage photos',
+        'label': 'Étape 6 sur 9 · Photos et dégâts',
         'route': RouteNames.photosDamagePath,
       };
     }
 
-    // All basic info complete, go to review
-    // ken kol chay basic mكمّل, next howa review
+    if (constat.officialForm.reconstructionError != null) {
+      return {
+        'step': 7,
+        'label': 'Étape 7 sur 9 · Reconstitution',
+        'route': RouteNames.accidentReconstructionPath,
+      };
+    }
     return {
-      'step': 7,
-      'label': 'Step 7 of 8 - Review and signature',
+      'step': 8,
+      'label': 'Étape 8 sur 9 · Vérification',
       'route': RouteNames.constatReviewPath,
     };
   }
 }
 
 // full-width block for long text fields: label on top, value below
+class _CaseTimeline extends StatelessWidget {
+  const _CaseTimeline({required this.constat});
+
+  final Constat constat;
+
+  @override
+  Widget build(BuildContext context) {
+    final events = <(DateTime, String, IconData)>[
+      (constat.createdAt, 'Dossier créé', Icons.edit_document),
+      if (constat.submittedAt case final date?)
+        (date, 'Déclaration soumise', Icons.send_outlined),
+      if (constat.approvalRequestedAt case final date?)
+        (date, 'Demande de confirmation envoyée', Icons.outgoing_mail),
+      if (constat.correctionRequestedAt case final date?)
+        (date, 'Correction demandée', Icons.edit_note_rounded),
+      if (constat.correctionResolvedAt case final date?)
+        (date, 'Correction enregistrée', Icons.check_outlined),
+      if (constat.partyBConfirmedAt case final date?)
+        (date, 'Confirmé par B', Icons.check_circle_outline),
+      if (constat.partyBRejectedAt case final date?)
+        (date, 'Refusé par B', Icons.cancel_outlined),
+      if (constat.adminReviewedAt case final date?)
+        (
+          date,
+          switch (constat.adminReviewStatus) {
+            'approved' => 'Approuvé par l’administration',
+            'rejected' => 'Refusé par l’administration',
+            _ => 'Examiné par l’administration',
+          },
+          Icons.gavel_outlined,
+        ),
+    ]..sort((a, b) => a.$1.compareTo(b.$1));
+    final theme = Theme.of(context);
+    final localizations = MaterialLocalizations.of(context);
+
+    return AxioraReveal(
+      child: SectionCard(
+        title: 'Suivi du dossier',
+        icon: Icons.timeline_rounded,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            for (final (index, (date, label, icon)) in events.indexed)
+              Container(
+                decoration: BoxDecoration(
+                  border: index == 0
+                      ? null
+                      : Border(top: BorderSide(color: theme.dividerColor)),
+                ),
+                padding: const EdgeInsets.symmetric(vertical: AppSpacing.xs),
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Icon(icon, color: theme.colorScheme.primary, size: 20),
+                    const SizedBox(width: AppSpacing.sm),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(label, style: theme.textTheme.titleSmall),
+                          Text(
+                            '${localizations.formatCompactDate(date.toLocal())} · '
+                            '${localizations.formatTimeOfDay(TimeOfDay.fromDateTime(date.toLocal()))}',
+                            style: theme.textTheme.bodySmall,
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
 class _LongTextBlock extends StatelessWidget {
   const _LongTextBlock(this.label, this.value);
 
@@ -1004,46 +1330,6 @@ class _DetailRow extends StatelessWidget {
 }
 
 // row sghira ywarri info chip/value
-class _InfoChip extends StatelessWidget {
-  const _InfoChip({required this.label, required this.value, this.color});
-
-  // label mte3 info
-  final String label;
-
-  // value mte3 info
-  final String value;
-
-  // couleur optionnelle
-  final Color? color;
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-
-    return Row(
-      children: [
-        // label
-        Text(
-          '$label: ',
-          style: theme.textTheme.labelMedium?.copyWith(
-            color: theme.colorScheme.onSurface.withValues(alpha: 0.7),
-          ),
-        ),
-
-        // value
-        Text(
-          value,
-          style: theme.textTheme.bodyMedium?.copyWith(
-            fontWeight: FontWeight.w600,
-            color: color ?? theme.colorScheme.onSurface,
-          ),
-        ),
-      ],
-    );
-  }
-}
-
-// thumbnail mte3 damage photo
 class _PhotoThumbnail extends StatelessWidget {
   const _PhotoThumbnail({required this.scan});
 
@@ -1071,7 +1357,9 @@ class _PhotoThumbnail extends StatelessWidget {
         borderRadius: BorderRadius.circular(12),
 
         // priority: local file ثم thumbnail ثم fileUrl ثم placeholder
-        child: hasLocalFile
+        child: scan.evidence != null
+            ? ConstatEvidenceImage(scan: scan)
+            : hasLocalFile
             ? Image.file(
                 File(scan.localFilePath!),
                 fit: BoxFit.cover,
@@ -1080,16 +1368,16 @@ class _PhotoThumbnail extends StatelessWidget {
                 },
               )
             : hasThumbnail
-            ? Image.network(
-                scan.thumbnailUrl!,
+            ? AuthAwareImage(
+                url: scan.thumbnailUrl!,
                 fit: BoxFit.cover,
                 errorBuilder: (context, error, stackTrace) {
                   return _PlaceholderPhoto(scan: scan);
                 },
               )
             : hasFileUrl
-            ? Image.network(
-                scan.fileUrl!,
+            ? AuthAwareImage(
+                url: scan.fileUrl!,
                 fit: BoxFit.cover,
                 errorBuilder: (context, error, stackTrace) {
                   return _PlaceholderPhoto(scan: scan);
@@ -1152,7 +1440,7 @@ String _formatDateTime(DateTime? value) {
 String _statusLabel(ConstatStatus status) {
   return switch (status) {
     ConstatStatus.draft => 'Draft',
-    ConstatStatus.submitted => 'Submitted',
+    ConstatStatus.submitted => 'Déclaration enregistrée',
   };
 }
 
@@ -1174,22 +1462,15 @@ IconData _getEntityIcon(String type) {
   }
 }
 
-// taccepti wala trejecti approval request
-Future<void> _handleApprovalResponse(
+Future<void> _handleConfirm(
   BuildContext context,
   WidgetRef ref,
-  String constatId, {
-  required bool accepted,
-}) async {
-  // session notifier
+  String constatId,
+) async {
   final notifier = ref.read(appSessionProvider.notifier);
-
-  // njibou constat
   final constat = notifier.getConstatById(constatId);
 
-  // Check if Party B info is complete before accepting
-  // 9bal accept, لازم Party B يكمل driver/vehicle/insurance info
-  if (accepted && constat != null && !notifier.isPartyBInfoComplete(constat)) {
+  if (constat != null && !notifier.isPartyBInfoComplete(constat)) {
     if (!context.mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(
       const SnackBar(
@@ -1203,44 +1484,193 @@ Future<void> _handleApprovalResponse(
     return;
   }
 
-  // Show loading indicator
-  // feedback loading lel user
   if (!context.mounted) return;
   ScaffoldMessenger.of(context).showSnackBar(
-    SnackBar(
-      content: Text(accepted ? 'Accepting...' : 'Rejecting...'),
-      duration: const Duration(seconds: 1),
+    const SnackBar(
+      content: Text('Confirming...'),
+      duration: Duration(seconds: 1),
     ),
   );
 
-  // nبعثou response lel approval
-  final success = await notifier.respondToConstatApproval(
-    constatId: constatId,
-    accepted: accepted,
-  );
+  final success = await notifier.confirmByPartyB(constatId);
 
   if (!context.mounted) return;
 
-  // feedback حسب result
   if (success) {
+    ref.read(appSessionProvider.notifier).clearCrossUserReviewState();
     ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text(
-          accepted
-              ? 'Constat accepted successfully'
-              : 'Constat rejected successfully',
-        ),
-        backgroundColor: accepted ? AppColors.success : AppColors.warning,
+      const SnackBar(
+        content: Text('Constat confirmé.'),
+        backgroundColor: AppColors.success,
       ),
     );
   } else {
     ScaffoldMessenger.of(context).showSnackBar(
       const SnackBar(
-        content: Text('Failed to respond to approval request'),
+        content: Text('Impossible de confirmer le constat.'),
         backgroundColor: AppColors.error,
       ),
     );
   }
+}
+
+Future<void> _showCorrectionDialog(
+  BuildContext context,
+  WidgetRef ref,
+  String constatId,
+) async {
+  final textController = TextEditingController();
+  final formKey = GlobalKey<FormState>();
+
+  return showDialog(
+    context: context,
+    animationStyle: AppMotion.overlay(context),
+    builder: (context) {
+      return AlertDialog(
+        title: const Text('Demander une correction'),
+        content: Form(
+          key: formKey,
+          child: TextFormField(
+            controller: textController,
+            decoration: const InputDecoration(
+              labelText: 'Correction Reason',
+              hintText: 'Describe what needs to be corrected...',
+            ),
+            validator: (value) {
+              if (value == null || value.trim().isEmpty) {
+                return 'Indiquez le motif de la correction.';
+              }
+              return null;
+            },
+            maxLines: 3,
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(),
+            child: const Text('Cancel'),
+          ),
+          ElevatedButton(
+            onPressed: () async {
+              if (!formKey.currentState!.validate()) return;
+              final reason = textController.text.trim();
+              Navigator.of(context).pop();
+
+              if (!context.mounted) return;
+              ScaffoldMessenger.of(context).showSnackBar(
+                const SnackBar(content: Text('Requesting correction...')),
+              );
+
+              final success = await ref
+                  .read(appSessionProvider.notifier)
+                  .requestCorrectionByPartyB(constatId, reason);
+
+              if (!context.mounted) return;
+              if (success) {
+                ref
+                    .read(appSessionProvider.notifier)
+                    .clearCrossUserReviewState();
+                ScaffoldMessenger.of(context).showSnackBar(
+                  const SnackBar(
+                    content: Text('Demande de correction enregistrée.'),
+                    backgroundColor: AppColors.success,
+                  ),
+                );
+              } else {
+                ScaffoldMessenger.of(context).showSnackBar(
+                  const SnackBar(
+                    content: Text('Impossible de demander une correction.'),
+                    backgroundColor: AppColors.error,
+                  ),
+                );
+              }
+            },
+            child: const Text('Submit'),
+          ),
+        ],
+      );
+    },
+  );
+}
+
+Future<void> _showRejectDialog(
+  BuildContext context,
+  WidgetRef ref,
+  String constatId,
+) async {
+  final textController = TextEditingController();
+  final formKey = GlobalKey<FormState>();
+
+  return showDialog(
+    context: context,
+    animationStyle: AppMotion.overlay(context),
+    builder: (context) {
+      return AlertDialog(
+        title: const Text('Refuse Constat'),
+        content: Form(
+          key: formKey,
+          child: TextFormField(
+            controller: textController,
+            decoration: const InputDecoration(
+              labelText: 'Refusal Reason',
+              hintText: 'Précisez le motif du refus.',
+            ),
+            validator: (value) {
+              if (value == null || value.trim().isEmpty) {
+                return 'Indiquez le motif du refus.';
+              }
+              return null;
+            },
+            maxLines: 3,
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(),
+            child: const Text('Cancel'),
+          ),
+          ElevatedButton(
+            style: ElevatedButton.styleFrom(backgroundColor: AppColors.error),
+            onPressed: () async {
+              if (!formKey.currentState!.validate()) return;
+              final reason = textController.text.trim();
+              Navigator.of(context).pop();
+
+              if (!context.mounted) return;
+              ScaffoldMessenger.of(context).showSnackBar(
+                const SnackBar(content: Text('Refusing constat...')),
+              );
+
+              final success = await ref
+                  .read(appSessionProvider.notifier)
+                  .rejectByPartyB(constatId, reason);
+
+              if (!context.mounted) return;
+              if (success) {
+                ref
+                    .read(appSessionProvider.notifier)
+                    .clearCrossUserReviewState();
+                ScaffoldMessenger.of(context).showSnackBar(
+                  const SnackBar(
+                    content: Text('Refus enregistré.'),
+                    backgroundColor: AppColors.success,
+                  ),
+                );
+              } else {
+                ScaffoldMessenger.of(context).showSnackBar(
+                  const SnackBar(
+                    content: Text('Impossible de refuser le constat.'),
+                    backgroundColor: AppColors.error,
+                  ),
+                );
+              }
+            },
+            child: const Text('Refuser', style: TextStyle(color: Colors.white)),
+          ),
+        ],
+      );
+    },
+  );
 }
 
 // banner ywarri approval status
@@ -1275,16 +1705,24 @@ class _ApprovalStatusBanner extends StatelessWidget {
 
     // nختارو UI حسب approval status
     switch (status) {
+      case Constat.pendingPartyBRegistration:
+        backgroundColor = isDarkMode
+            ? AppColors.warning.withAlpha(55)
+            : AppColors.warningLight;
+        textColor = AppColors.warning;
+        icon = Icons.person_add_alt_1;
+        label = 'En attente d’identification de la partie B';
+        description =
+            'La partie B sera avertie après validation indépendante de son contrat. Elle peut préparer ses profils dans son compte.';
+        break;
       case 'pending':
         backgroundColor = isDarkMode
             ? AppColors.warning.withAlpha(55)
             : AppColors.warningLight;
-        textColor = isDarkMode
-            ? AppColors.warning
-            : AppColors.warning;
+        textColor = isDarkMode ? AppColors.warning : AppColors.warning;
         icon = Icons.pending_outlined;
-        label = 'Pending approval';
-        description = 'Waiting for the other party to review and respond.';
+        label = 'En attente de confirmation B';
+        description = 'La partie B peut consulter le constat et y répondre.';
         break;
       case 'accepted':
         backgroundColor = isDarkMode
@@ -1304,13 +1742,23 @@ class _ApprovalStatusBanner extends StatelessWidget {
         label = 'Rejected';
         description = 'The other party has rejected this constat.';
         break;
+      case 'correction':
+      case 'correction_requested':
+        backgroundColor = isDarkMode
+            ? AppColors.info.withAlpha(55)
+            : AppColors.infoLight;
+        textColor = isDarkMode ? AppColors.info : AppColors.primaryDark;
+        icon = Icons.edit_note;
+        label = 'Correction Requested';
+        description = 'The other party has requested a correction.';
+        break;
       default:
         backgroundColor = isDarkMode
             ? theme.colorScheme.surface
             : AppColors.surfaceAlt;
         textColor = theme.colorScheme.onSurface;
         icon = Icons.info_outline;
-        label = 'No approval request';
+        label = 'Aucune demande de confirmation';
         description = 'This constat does not have an approval request.';
     }
 
@@ -1415,19 +1863,19 @@ class _PartyBCompletionStatus extends StatelessWidget {
     return Column(
       children: [
         _CompletionStatusRow(
-          label: 'Driver information',
+          label: 'Informations du conducteur',
           isComplete: hasDriver,
           isDarkMode: isDarkMode,
         ),
         const SizedBox(height: 8),
         _CompletionStatusRow(
-          label: 'Vehicle information',
+          label: 'Informations du véhicule',
           isComplete: hasVehicle,
           isDarkMode: isDarkMode,
         ),
         const SizedBox(height: 8),
         _CompletionStatusRow(
-          label: 'Insurance information',
+          label: 'Informations d’assurance',
           isComplete: hasInsurance,
           isDarkMode: isDarkMode,
         ),
@@ -1483,5 +1931,18 @@ class _CompletionStatusRow extends StatelessWidget {
         ),
       ],
     );
+  }
+}
+
+bool _isPartyBCorrectionRequested(Constat constat) {
+  try {
+    return LegacyToCanonicalMapper.mapStatus(
+          legacyStatus: constat.status,
+          legacyApprovalStatus: constat.approvalStatus,
+          legacyAdminReviewStatus: constat.adminReviewStatus,
+        ) ==
+        CanonicalBusinessStatus.correctionRequestedByPartyB;
+  } on LegacyMappingException {
+    return false;
   }
 }

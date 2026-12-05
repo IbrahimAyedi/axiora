@@ -3,9 +3,11 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
 import '../../../../app/router/route_names.dart';
+import '../../../../app/theme/app_tokens.dart';
 import '../../../../core/providers/app_session_provider.dart';
 import '../../../../core/widgets/app_button.dart';
 import '../../../../core/widgets/app_page_scaffold.dart';
+import '../../../../core/widgets/axiora_page_header.dart';
 import '../widgets/image_quality_banner.dart';
 import '../widgets/ocr_result_card.dart';
 
@@ -27,82 +29,38 @@ class _PreviewScreenState extends ConsumerState<PreviewScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
     final activeScan = ref.watch(appSessionProvider).activeScan;
-    final previewText = activeScan?.ocrRawText ?? 'Capture ready';
+    final previewText = activeScan?.ocrRawText ?? 'Capture prête';
     final qualityLabel =
         activeScan?.extractedData?['qualityLabel'] as String? ??
-        'Preview queued';
+        'Aperçu en attente';
     final qualityScore = _formatQualityScore(activeScan?.qualityScore);
 
     return AppPageScaffold(
-      title: 'Preview capture',
-      subtitle: 'Review before processing',
+      title: 'Aperçu de la capture',
       body: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Container(
-            height: 220,
-            decoration: BoxDecoration(
-              color: const Color(0xFFE8EEF6),
-              borderRadius: BorderRadius.circular(24),
-              border: Border.all(color: const Color(0xFFD7E0EA)),
-            ),
-            child: Column(
-              mainAxisAlignment: MainAxisAlignment.center,
-              children: [
-                Container(
-                  width: 60,
-                  height: 60,
-                  decoration: BoxDecoration(
-                    color: Colors.white,
-                    borderRadius: BorderRadius.circular(18),
-                    border: Border.all(color: const Color(0xFFD7E0EA)),
-                  ),
-                  child: const Icon(
-                    Icons.image_outlined,
-                    size: 28,
-                    color: Color(0xFF5C6773),
-                  ),
-                ),
-                const SizedBox(height: 12),
-                Text(
-                  'Captured vehicle image',
-                  style: theme.textTheme.titleMedium?.copyWith(
-                    color: const Color(0xFF5C6773),
-                  ),
-                ),
-                const SizedBox(height: 4),
-                Text(
-                  activeScan == null
-                      ? 'Preparing document scan session'
-                      : 'Scan ${activeScan.status.value} for ${activeScan.scanType.value}',
-                  style: theme.textTheme.bodyMedium?.copyWith(fontSize: 12),
-                ),
-              ],
-            ),
+          const AxioraPageHeader(
+            icon: Icons.image_outlined,
+            title: 'Vérifiez votre capture',
+            subtitle:
+                'Assurez-vous que le document est lisible avant de lancer l’analyse.',
           ),
-          const SizedBox(height: 14),
+          const SizedBox(height: AppSpacing.md),
           OcrResultCard(text: previewText),
           const SizedBox(height: 10),
-          ImageQualityBanner(
-            label: qualityLabel,
-            score: qualityScore,
-          ),
+          ImageQualityBanner(label: qualityLabel, score: qualityScore),
           const SizedBox(height: 12),
-          Text(
-            'This preview step helps confirm readability before sending to the OCR pipeline.',
-            style: theme.textTheme.bodyMedium,
-          ),
           const SizedBox(height: 24),
           AppButton(
-            label: 'Continue to processing',
+            label: 'Lancer l’analyse',
             icon: Icons.arrow_forward_rounded,
             onPressed: () => context.push(RouteNames.processingPath),
           ),
           const SizedBox(height: 10),
           AppButton(
-            label: 'Retake',
+            label: 'Reprendre la capture',
             variant: AppButtonVariant.secondary,
             icon: Icons.camera_alt_outlined,
             onPressed: () => context.pop(),

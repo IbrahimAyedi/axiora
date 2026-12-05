@@ -5,8 +5,12 @@ import 'package:go_router/go_router.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../../../app/router/route_names.dart';
+import '../../../../app/theme/app_tokens.dart';
+import '../../../../core/widgets/app_button.dart';
 import '../../../../core/providers/theme_provider.dart';
 import '../../../../core/storage/cache_keys.dart';
+import '../../../../core/providers/app_session_provider.dart';
+import '../../../../core/services/local_backend.dart';
 import '../../../../core/widgets/app_page_scaffold.dart';
 import '../../../../core/widgets/section_card.dart';
 
@@ -27,29 +31,30 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
   Widget build(BuildContext context) {
     final themeMode = ref.watch(themeModeProvider);
     final isDarkMode = themeMode == ThemeMode.dark;
-    final theme = Theme.of(context);
 
     return AppPageScaffold(
-      title: 'Settings',
-      subtitle: 'Mobile experience preferences',
+      title: 'Paramètres',
+      backFallback: RouteNames.profilePath,
       body: Column(
         children: [
           SectionCard(
-            title: 'Appearance',
+            title: 'Apparence',
+            icon: Icons.palette_outlined,
             child: _CustomSwitchTile(
-              title: 'Dark mode',
+              title: 'Mode sombre',
               subtitle: isDarkMode
-                  ? 'Dark theme enabled'
-                  : 'Light theme enabled',
+                  ? 'Thème sombre activé'
+                  : 'Thème clair activé',
               value: isDarkMode,
               onChanged: (value) {
                 ref.read(themeModeProvider.notifier).toggleTheme();
               },
             ),
           ),
-          const SizedBox(height: 12),
+          const SizedBox(height: AppSpacing.sm),
           SectionCard(
-            title: 'Notifications & feedback',
+            title: 'Notifications et retour tactile',
+            icon: Icons.notifications_outlined,
             child: Column(
               children: [
                 _CustomSwitchTile(
@@ -58,13 +63,13 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                   onChanged: (value) =>
                       setState(() => notificationsEnabled = value),
                 ),
-                const SizedBox(height: 12),
+                const SizedBox(height: AppSpacing.sm),
                 _CustomSwitchTile(
-                  title: 'Sound',
+                  title: 'Son',
                   value: soundEnabled,
                   onChanged: (value) => setState(() => soundEnabled = value),
                 ),
-                const SizedBox(height: 12),
+                const SizedBox(height: AppSpacing.sm),
                 _CustomSwitchTile(
                   title: 'Vibration',
                   value: vibrationEnabled,
@@ -74,16 +79,17 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
               ],
             ),
           ),
-          const SizedBox(height: 12),
+          const SizedBox(height: AppSpacing.sm),
           SectionCard(
-            title: 'Language',
-            subtitle: 'Placeholder localization selector',
+            title: 'Langue',
+            icon: Icons.language_rounded,
+            subtitle: 'La sélection est disponible en aperçu.',
             child: DropdownButtonFormField<String>(
               initialValue: language,
               items: const [
-                DropdownMenuItem(value: 'English', child: Text('English')),
-                DropdownMenuItem(value: 'French', child: Text('French')),
-                DropdownMenuItem(value: 'Arabic', child: Text('Arabic')),
+                DropdownMenuItem(value: 'English', child: Text('Anglais')),
+                DropdownMenuItem(value: 'French', child: Text('Français')),
+                DropdownMenuItem(value: 'Arabic', child: Text('Arabe')),
               ],
               onChanged: (value) {
                 if (value != null) {
@@ -92,34 +98,26 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
               },
             ),
           ),
-          const SizedBox(height: 12),
+          const SizedBox(height: AppSpacing.sm),
           SectionCard(
-            title: 'Account',
-            child: InkWell(
-              onTap: () async {
+            title: 'Compte',
+            icon: Icons.manage_accounts_outlined,
+            child: AppButton(
+              label: 'Se déconnecter',
+              icon: Icons.logout_rounded,
+              variant: AppButtonVariant.secondary,
+              onPressed: () async {
+                if (LocalBackendConfig.enabled) {
+                  await ref.read(appSessionProvider.notifier).signOut();
+                  if (context.mounted) context.go(RouteNames.loginPath);
+                  return;
+                }
                 final prefs = await SharedPreferences.getInstance();
                 await prefs.setBool(CacheKeys.rememberMe, false);
                 await FirebaseAuth.instance.signOut();
                 if (!context.mounted) return;
                 context.go(RouteNames.loginPath);
               },
-              borderRadius: BorderRadius.circular(8),
-              child: Padding(
-                padding: const EdgeInsets.symmetric(vertical: 12),
-                child: Row(
-                  children: [
-                    Icon(Icons.logout, color: theme.colorScheme.primary),
-                    const SizedBox(width: 16),
-                    Text(
-                      'Logout',
-                      style: theme.textTheme.bodyMedium?.copyWith(
-                        fontWeight: FontWeight.w500,
-                        inherit: false,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
             ),
           ),
         ],
@@ -142,39 +140,11 @@ class _CustomSwitchTile extends StatelessWidget {
   final ValueChanged<bool> onChanged;
 
   @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-
-    return Row(
-      children: [
-        Expanded(
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(
-                title,
-                style: theme.textTheme.bodyMedium?.copyWith(
-                  fontWeight: FontWeight.w500,
-                  inherit: false,
-                ),
-              ),
-              if (subtitle != null) ...[
-                const SizedBox(height: 2),
-                Text(
-                  subtitle!,
-                  style: theme.textTheme.bodySmall?.copyWith(
-                    color: theme.textTheme.bodySmall?.color?.withValues(
-                      alpha: 0.7,
-                    ),
-                    inherit: false,
-                  ),
-                ),
-              ],
-            ],
-          ),
-        ),
-        Switch(value: value, onChanged: onChanged),
-      ],
-    );
-  }
+  Widget build(BuildContext context) => SwitchListTile(
+    contentPadding: EdgeInsets.zero,
+    title: Text(title),
+    subtitle: subtitle == null ? null : Text(subtitle!),
+    value: value,
+    onChanged: onChanged,
+  );
 }

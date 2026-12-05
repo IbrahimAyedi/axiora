@@ -1,6 +1,6 @@
 import 'package:flutter/material.dart';
 
-import '../../app/theme/app_colors.dart';
+import '../../app/theme/app_tokens.dart';
 
 class SectionCard extends StatelessWidget {
   const SectionCard({
@@ -27,11 +27,11 @@ class SectionCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final effectiveIconColor = iconColor ?? AppColors.primary;
+    final effectiveIconColor = iconColor ?? theme.colorScheme.primary;
 
     return Card(
       child: Padding(
-        padding: const EdgeInsets.all(18),
+        padding: const EdgeInsets.all(AppSpacing.md),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
@@ -41,35 +41,31 @@ class SectionCard extends StatelessWidget {
                 children: [
                   if (icon != null) ...[
                     Container(
-                      width: 32,
-                      height: 32,
+                      width: 36,
+                      height: 36,
                       decoration: BoxDecoration(
                         color: effectiveIconColor.withAlpha(22),
-                        borderRadius: BorderRadius.circular(8),
+                        borderRadius: BorderRadius.circular(AppRadius.input),
                       ),
                       alignment: Alignment.center,
-                      child: Icon(
-                        icon,
-                        size: 16,
-                        color: effectiveIconColor,
-                      ),
+                      child: Icon(icon, size: 18, color: effectiveIconColor),
                     ),
-                    const SizedBox(width: 10),
+                    const SizedBox(width: AppSpacing.sm),
                   ],
                   Expanded(
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        Text(
-                          title!,
-                          style: theme.textTheme.titleMedium,
+                        Semantics(
+                          header: true,
+                          child: Text(
+                            title!,
+                            style: theme.textTheme.titleMedium,
+                          ),
                         ),
                         if (subtitle != null) ...[
                           const SizedBox(height: 3),
-                          Text(
-                            subtitle!,
-                            style: theme.textTheme.bodySmall,
-                          ),
+                          Text(subtitle!, style: theme.textTheme.bodySmall),
                         ],
                       ],
                     ),
@@ -77,9 +73,9 @@ class SectionCard extends StatelessWidget {
                   ?trailing,
                 ],
               ),
-              const SizedBox(height: 14),
-              const Divider(height: 1),
-              const SizedBox(height: 14),
+              const SizedBox(height: AppSpacing.sm),
+              const Divider(),
+              const SizedBox(height: AppSpacing.md),
             ],
             child,
           ],

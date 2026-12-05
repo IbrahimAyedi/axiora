@@ -1,40 +1,50 @@
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
-import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../../../app/router/route_names.dart';
 import '../../../../app/theme/app_colors.dart';
-import '../../../../core/storage/cache_keys.dart';
+import '../../../../app/theme/app_tokens.dart';
+import '../../../../core/services/auth_session_recovery_service.dart';
+import '../../../../core/services/local_backend.dart';
 import '../../../../core/utils/validators.dart';
-import '../../../../core/widgets/app_text_input.dart';
+import '../widgets/auth_form.dart';
+import '../widgets/auth_glass_surface.dart';
+import '../widgets/auth_icon.dart';
 
-class LoginScreen extends StatefulWidget {
-  const LoginScreen({super.key});
+class LoginScreen extends ConsumerStatefulWidget {
+  const LoginScreen({super.key, this.sessionRecovery});
+
+  final AuthSessionRecoveryCoordinator? sessionRecovery;
 
   @override
-  State<LoginScreen> createState() => _LoginScreenState();
+  ConsumerState<LoginScreen> createState() => _LoginScreenState();
 }
 
-class _LoginScreenState extends State<LoginScreen> {
+class _LoginScreenState extends ConsumerState<LoginScreen> {
   final _formKey = GlobalKey<FormState>();
   final _identifierController = TextEditingController();
   final _passwordController = TextEditingController();
 
-  bool _rememberMe = false;
   bool _submitting = false;
+  bool _hidePassword = true;
+
+  AuthSessionRecoveryCoordinator get _sessionRecovery =>
+      widget.sessionRecovery ?? authSessionRecovery;
 
   @override
   void initState() {
     super.initState();
-    _loadRememberMe();
-  }
-
-  Future<void> _loadRememberMe() async {
-    final prefs = await SharedPreferences.getInstance();
-    if (!mounted) return;
-    setState(() => _rememberMe = prefs.getBool(CacheKeys.rememberMe) ?? false);
+    final recoveryMessage = _sessionRecovery.consumePendingLoginMessage();
+    if (recoveryMessage != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text(recoveryMessage)));
+      });
+    }
   }
 
   @override
@@ -44,20 +54,100 @@ class _LoginScreenState extends State<LoginScreen> {
     super.dispose();
   }
 
+  Future<void> _sendPasswordReset() async {
+    if (LocalBackendConfig.enabled) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Réinitialisation indisponible en mode local.'),
+        ),
+      );
+      return;
+    }
+    final prefill = _identifierController.text.trim();
+
+    // Dialog owns its own controller via StatefulWidget — avoids the
+    // '_dependents.isEmpty' crash that fires when a manually-disposed
+    // TextEditingController is still attached during the pop animation.
+    final enteredEmail = await showDialog<String>(
+      context: context,
+      barrierColor: const Color(0xA608142C),
+      animationStyle: AppMotion.reduced(context)
+          ? AnimationStyle.noAnimation
+          : null,
+      builder: (_) => Theme(
+        data: AuthPage.theme,
+        child: _ForgotPasswordDialog(initialEmail: prefill),
+      ),
+    );
+
+    if (enteredEmail == null || enteredEmail.isEmpty || !mounted) return;
+
+    try {
+      await FirebaseAuth.instance.sendPasswordResetEmail(email: enteredEmail);
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            'E-mail de réinitialisation envoyé. Vérifiez votre boîte mail.',
+          ),
+          backgroundColor: AppColors.success,
+        ),
+      );
+    } on FirebaseAuthException catch (e) {
+      if (!mounted) return;
+      final message = switch (e.code) {
+        'user-not-found' => 'Aucun compte trouvé pour cet e-mail.',
+        'invalid-email' => 'Adresse e-mail invalide.',
+        _ => 'Impossible d\'envoyer l\'e-mail. Veuillez réessayer.',
+      };
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(message), backgroundColor: AppColors.error),
+      );
+    }
+  }
+
   Future<void> _submit() async {
     if (!_formKey.currentState!.validate() || _submitting) return;
     setState(() => _submitting = true);
 
+    if (LocalBackendConfig.enabled) {
+      try {
+        final user = await ref
+            .read(localBackendProvider)
+            .login(_identifierController.text.trim(), _passwordController.text);
+        _passwordController.clear();
+        ref.read(localAuthProvider.notifier).state = user;
+        if (mounted) context.go(RouteNames.homePath);
+      } on LocalBackendException catch (error) {
+        if (mounted) {
+          ScaffoldMessenger.of(
+            context,
+          ).showSnackBar(SnackBar(content: Text(error.message)));
+        }
+      } finally {
+        if (mounted) setState(() => _submitting = false);
+      }
+      return;
+    }
     try {
       await FirebaseAuth.instance.signInWithEmailAndPassword(
         email: _identifierController.text.trim(),
         password: _passwordController.text,
       );
+      _sessionRecovery.markAuthenticated();
 
-      final prefs = await SharedPreferences.getInstance();
-      await prefs.setBool(CacheKeys.rememberMe, _rememberMe);
+      // Refresh token so emailVerified reflects the current state.
+      await FirebaseAuth.instance.currentUser?.reload();
 
       if (!mounted) return;
+
+      final emailVerified =
+          FirebaseAuth.instance.currentUser?.emailVerified ?? false;
+      if (!emailVerified) {
+        context.go(RouteNames.emailVerificationPath);
+        return;
+      }
+
       context.go(RouteNames.homePath);
     } on FirebaseAuthException catch (e) {
       if (!mounted) return;
@@ -81,299 +171,170 @@ class _LoginScreenState extends State<LoginScreen> {
           message = 'Connexion échouée. Veuillez réessayer.';
       }
 
-      ScaffoldMessenger.of(context)
-          .showSnackBar(SnackBar(content: Text(message)));
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text(message)));
     }
   }
 
   @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-
-    return AnnotatedRegion<SystemUiOverlayStyle>(
-      value: const SystemUiOverlayStyle(
-        statusBarColor: Colors.transparent,
-        statusBarIconBrightness: Brightness.dark,
-        statusBarBrightness: Brightness.light,
+  Widget build(BuildContext context) => AuthPage(
+    title: 'Connexion',
+    description: 'Retrouvez vos constats et documents.',
+    formKey: _formKey,
+    alternatePrompt: 'Pas de compte ?',
+    alternateLabel: 'Créer un compte',
+    onAlternate: () => context.push(RouteNames.registerPath),
+    fields: [
+      AuthField(
+        label: 'Adresse e-mail',
+        hint: 'exemple@email.com',
+        controller: _identifierController,
+        icon: AuthGlyph.mail,
+        keyboardType: TextInputType.emailAddress,
+        validator: (value) => Validators.requiredField(value, label: 'Email'),
       ),
-      child: Scaffold(
-        backgroundColor: AppColors.background,
-        body: Stack(
-          fit: StackFit.expand,
-          children: [
-            // ── Background image ──────────────────────────────────────────
-            Image.asset(
-              'assets/images/bg_auth_axiora.jpeg',
-              fit: BoxFit.cover,
-            ),
+      const SizedBox(height: AppSpacing.md),
+      AuthField(
+        label: 'Mot de passe',
+        controller: _passwordController,
+        obscureText: _hidePassword,
+        icon: AuthGlyph.lock,
+        validator: Validators.password,
+        visibilityTooltip: _hidePassword
+            ? 'Afficher le mot de passe'
+            : 'Masquer le mot de passe',
+        onToggleVisibility: () =>
+            setState(() => _hidePassword = !_hidePassword),
+      ),
+      Align(
+        alignment: AlignmentDirectional.centerEnd,
+        child: TextButton(
+          onPressed: _sendPasswordReset,
+          style: TextButton.styleFrom(
+            minimumSize: const Size(0, AppSpacing.touchTarget),
+          ),
+          child: const Text('Mot de passe oublié ?'),
+        ),
+      ),
+      const SizedBox(height: AppSpacing.xs),
+      AuthSubmitButton(
+        label: 'Se connecter',
+        progressLabel: 'Connexion…',
+        submitting: _submitting,
+        onPressed: _submit,
+      ),
+    ],
+  );
+}
 
-            // ── Very soft white/light-blue overlay ────────────────────────
-            Container(
-              decoration: const BoxDecoration(
-                gradient: LinearGradient(
-                  colors: [
-                    Color(0x55F4F7FB), // top — 33 %
-                    Color(0x99F4F7FB), // mid — 60 %
-                    Color(0xCCFFFFFF), // bottom — 80 %
-                  ],
-                  begin: Alignment.topCenter,
-                  end: Alignment.bottomCenter,
-                  stops: [0.0, 0.4, 1.0],
-                ),
-              ),
-            ),
+// ---------------------------------------------------------------------------
+// Dialog widget that owns its own TextEditingController so disposal is
+// handled by the widget lifecycle — prevents the '_dependents.isEmpty'
+// assertion that fires when a controller is disposed while the TextField
+// inside the exit animation still holds a reference to it.
+// ---------------------------------------------------------------------------
 
-            // ── Scrollable content ────────────────────────────────────────
-            SafeArea(
-              child: SingleChildScrollView(
-                padding: const EdgeInsets.symmetric(horizontal: 24),
-                child: Form(
-                  key: _formKey,
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [
-                      const SizedBox(height: 44),
+class _ForgotPasswordDialog extends StatefulWidget {
+  const _ForgotPasswordDialog({required this.initialEmail});
 
-                      // ── Logo + brand ──────────────────────────────────────
-                      Center(
-                        child: Column(
-                          children: [
-                            Container(
-                              width: 72,
-                              height: 72,
-                              decoration: BoxDecoration(
-                                borderRadius: BorderRadius.circular(18),
-                                boxShadow: [
-                                  BoxShadow(
-                                    color: AppColors.primary.withValues(
-                                      alpha: 0.12,
-                                    ),
-                                    blurRadius: 14,
-                                    offset: const Offset(0, 5),
-                                  ),
-                                ],
-                              ),
-                              child: ClipRRect(
-                                borderRadius: BorderRadius.circular(18),
-                                child: Image.asset(
-                                  'assets/images/logo.png',
-                                  width: 72,
-                                  height: 72,
-                                  fit: BoxFit.cover,
-                                ),
-                              ),
-                            ),
-                            const SizedBox(height: 12),
-                            Text(
-                              'Axiora',
-                              style: theme.textTheme.titleLarge?.copyWith(
-                                color: AppColors.primary,
-                                fontWeight: FontWeight.w800,
-                                letterSpacing: 0.2,
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
+  final String initialEmail;
 
-                      const SizedBox(height: 28),
+  @override
+  State<_ForgotPasswordDialog> createState() => _ForgotPasswordDialogState();
+}
 
-                      // ── Auth card ─────────────────────────────────────────
-                      Container(
-                        decoration: BoxDecoration(
-                          color: Colors.white,
-                          borderRadius: BorderRadius.circular(28),
-                          boxShadow: [
-                            BoxShadow(
-                              color: const Color(
-                                0xFF0B2D4D,
-                              ).withValues(alpha: 0.07),
-                              blurRadius: 28,
-                              offset: const Offset(0, 6),
-                            ),
-                          ],
-                        ),
-                        padding: const EdgeInsets.all(28),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.stretch,
-                          children: [
-                            // Title
-                            Text(
-                              'Bienvenue',
-                              style: theme.textTheme.headlineSmall?.copyWith(
-                                color: AppColors.primary,
-                                fontWeight: FontWeight.w700,
-                              ),
-                            ),
-                            const SizedBox(height: 6),
+class _ForgotPasswordDialogState extends State<_ForgotPasswordDialog> {
+  late final TextEditingController _ctrl;
 
-                            // Subtitle
-                            Text(
-                              'Connectez-vous à votre espace Axiora.',
-                              style: theme.textTheme.bodyMedium?.copyWith(
-                                color: AppColors.textSecondary,
-                              ),
-                            ),
-                            const SizedBox(height: 24),
+  @override
+  void initState() {
+    super.initState();
+    _ctrl = TextEditingController(text: widget.initialEmail);
+  }
 
-                            // Email
-                            AppTextInput(
-                              label: 'Email',
-                              hint: 'exemple@email.com',
-                              controller: _identifierController,
-                              prefixIcon: Icons.person_outline,
-                              keyboardType: TextInputType.emailAddress,
-                              validator: (value) => Validators.requiredField(
-                                value,
-                                label: 'Email',
-                              ),
-                            ),
-                            const SizedBox(height: 14),
+  @override
+  void dispose() {
+    _ctrl.dispose();
+    super.dispose();
+  }
 
-                            // Password
-                            AppTextInput(
-                              label: 'Mot de passe',
-                              hint: 'Votre mot de passe',
-                              controller: _passwordController,
-                              obscureText: true,
-                              prefixIcon: Icons.lock_outline,
-                              validator: Validators.password,
-                            ),
-                            const SizedBox(height: 6),
-
-                            // Forgot password
-                            Align(
-                              alignment: Alignment.centerRight,
-                              child: TextButton(
-                                style: TextButton.styleFrom(
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 4,
-                                    vertical: 4,
-                                  ),
-                                  minimumSize: Size.zero,
-                                  tapTargetSize:
-                                      MaterialTapTargetSize.shrinkWrap,
-                                ),
-                                onPressed: () {},
-                                child: Text(
-                                  'Mot de passe oublié ?',
-                                  style: theme.textTheme.labelMedium?.copyWith(
-                                    color: AppColors.trustBlue,
-                                  ),
-                                ),
-                              ),
-                            ),
-                            const SizedBox(height: 4),
-
-                            // Remember me
-                            Row(
-                              children: [
-                                Checkbox(
-                                  value: _rememberMe,
-                                  onChanged: (v) =>
-                                      setState(() => _rememberMe = v ?? false),
-                                  visualDensity: VisualDensity.compact,
-                                  materialTapTargetSize:
-                                      MaterialTapTargetSize.shrinkWrap,
-                                  activeColor: AppColors.primary,
-                                ),
-                                GestureDetector(
-                                  onTap: () => setState(
-                                    () => _rememberMe = !_rememberMe,
-                                  ),
-                                  child: Text(
-                                    'Rester connecté',
-                                    style: theme.textTheme.bodyMedium,
-                                  ),
-                                ),
-                              ],
-                            ),
-                            const SizedBox(height: 20),
-
-                            // Se connecter — gradient button, no icon
-                            SizedBox(
-                              height: 54,
-                              child: DecoratedBox(
-                                decoration: BoxDecoration(
-                                  gradient: LinearGradient(
-                                    colors: _submitting
-                                        ? [
-                                            const Color(0xFFB0BEC5),
-                                            const Color(0xFF90A4AE),
-                                          ]
-                                        : [
-                                            const Color(0xFF1769AA),
-                                            const Color(0xFF0B2D4D),
-                                          ],
-                                    begin: Alignment.centerLeft,
-                                    end: Alignment.centerRight,
-                                  ),
-                                  borderRadius: BorderRadius.circular(14),
-                                ),
-                                child: ElevatedButton(
-                                  onPressed: _submitting ? null : _submit,
-                                  style: ElevatedButton.styleFrom(
-                                    backgroundColor: Colors.transparent,
-                                    foregroundColor: Colors.white,
-                                    shadowColor: Colors.transparent,
-                                    elevation: 0,
-                                    shape: RoundedRectangleBorder(
-                                      borderRadius: BorderRadius.circular(14),
-                                    ),
-                                    textStyle: const TextStyle(
-                                      fontFamily: 'Inter',
-                                      fontSize: 15,
-                                      fontWeight: FontWeight.w600,
-                                      letterSpacing: 0.3,
-                                    ),
-                                  ),
-                                  child: Text(
-                                    _submitting ? 'Connexion…' : 'Se connecter',
-                                  ),
-                                ),
-                              ),
-                            ),
-                            const SizedBox(height: 20),
-
-                            // Inline link → register
-                            Center(
-                              child: Wrap(
-                                alignment: WrapAlignment.center,
-                                crossAxisAlignment: WrapCrossAlignment.center,
-                                children: [
-                                  Text(
-                                    "Vous n'avez pas de compte ? ",
-                                    style: theme.textTheme.bodySmall?.copyWith(
-                                      color: AppColors.textSecondary,
-                                    ),
-                                  ),
-                                  GestureDetector(
-                                    onTap: () => context.push(
-                                      RouteNames.registerPath,
-                                    ),
-                                    child: Text(
-                                      'Créer un compte',
-                                      style: theme.textTheme.bodySmall
-                                          ?.copyWith(
-                                            color: AppColors.trustBlue,
-                                            fontWeight: FontWeight.w700,
-                                          ),
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-
-                      const SizedBox(height: 32),
-                    ],
+  @override
+  Widget build(BuildContext context) {
+    return Dialog(
+      insetAnimationDuration: AppMotion.resolve(context, AppMotion.quick),
+      insetPadding: const EdgeInsets.symmetric(
+        horizontal: AppSpacing.lg,
+        vertical: AppSpacing.md,
+      ),
+      constraints: const BoxConstraints(maxWidth: 420),
+      elevation: 0,
+      backgroundColor: Colors.transparent,
+      shape: const RoundedRectangleBorder(),
+      child: AuthGlassSurface(
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.all(AppSpacing.lg),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              const Align(
+                alignment: AlignmentDirectional.centerStart,
+                child: DecoratedBox(
+                  decoration: BoxDecoration(
+                    color: Color(0x80F4FAFF),
+                    border: Border.fromBorderSide(
+                      BorderSide(color: Color(0x8095B9DE)),
+                    ),
+                    borderRadius: BorderRadius.all(Radius.circular(12)),
+                  ),
+                  child: Padding(
+                    padding: EdgeInsets.all(AppSpacing.xs),
+                    child: AuthIcon(AuthGlyph.lock, color: AppColors.trustBlue),
                   ),
                 ),
               ),
-            ),
-          ],
+              const SizedBox(height: AppSpacing.sm),
+              Semantics(
+                header: true,
+                child: Text(
+                  'Mot de passe oublié',
+                  style: Theme.of(context).textTheme.titleLarge,
+                ),
+              ),
+              const SizedBox(height: AppSpacing.xs),
+              const Text(
+                'Saisissez votre adresse e-mail pour recevoir un lien de réinitialisation.',
+              ),
+              const SizedBox(height: AppSpacing.md),
+              TextField(
+                controller: _ctrl,
+                keyboardType: TextInputType.emailAddress,
+                autofocus: true,
+                decoration: const InputDecoration(
+                  labelText: 'Adresse e-mail',
+                  prefixIcon: AuthIcon(AuthGlyph.mail),
+                ),
+              ),
+              const SizedBox(height: AppSpacing.md),
+              AuthSubmitButton(
+                label: 'Envoyer',
+                submitting: false,
+                progressLabel: 'Envoi…',
+                onPressed: () => Navigator.of(context).pop(_ctrl.text.trim()),
+              ),
+              const SizedBox(height: AppSpacing.xxs),
+              Align(
+                child: TextButton(
+                  onPressed: () => Navigator.of(context).pop(null),
+                  style: TextButton.styleFrom(
+                    minimumSize: const Size(0, AppSpacing.touchTarget),
+                  ),
+                  child: const Text('Annuler'),
+                ),
+              ),
+            ],
+          ),
         ),
       ),
     );

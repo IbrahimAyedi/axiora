@@ -9,14 +9,7 @@ class EntityExtractionService {
 
   // initialisation mte3 entity extractor
   Future<void> initialize() async {
-    try {
-      // nختارو language french 5ater description ممكن تكون bil francais
-      _extractor = EntityExtractor(language: EntityExtractorLanguage.french);
-      debugPrint('Entity extractor initialized');
-    } catch (e) {
-      // ken fama erreur fi initialization
-      debugPrint('Error initializing entity extractor: $e');
-    }
+    _extractor ??= EntityExtractor(language: EntityExtractorLanguage.french);
   }
 
   // extract entities men text
@@ -26,46 +19,30 @@ class EntityExtractionService {
       return [];
     }
 
-    try {
-      // ken extractor mazal ma t3amallouch initialize, nعملouh
-      if (_extractor == null) {
-        await initialize();
+    await initialize();
+    // ML Kit yanalysi text w yrajja3 annotations
+    final annotations = await _extractor!.annotateText(text);
+
+    // liste final mte3 entities
+    final entities = <Map<String, dynamic>>[];
+
+    // nعديو 3la kol annotation
+    for (final annotation in annotations) {
+      // kol annotation tnajem feha akther men entity
+      for (final entity in annotation.entities) {
+        // n7adhrou entity data bech UI wala constat yesta3melha
+        final entityData = <String, dynamic>{
+          'type': _entityTypeToString(entity.type),
+          'text': annotation.text,
+        };
+
+        // nzidou entity lel liste
+        entities.add(entityData);
       }
-
-      // ken ba3d initialize mazal null, nوقفou
-      if (_extractor == null) {
-        debugPrint('Entity extractor not ready');
-        return [];
-      }
-
-      // ML Kit yanalysi text w yrajja3 annotations
-      final annotations = await _extractor!.annotateText(text);
-
-      // liste final mte3 entities
-      final entities = <Map<String, dynamic>>[];
-
-      // nعديو 3la kol annotation
-      for (final annotation in annotations) {
-        // kol annotation tnajem feha akther men entity
-        for (final entity in annotation.entities) {
-          // n7adhrou entity data bech UI wala constat yesta3melha
-          final entityData = <String, dynamic>{
-            'type': _entityTypeToString(entity.type),
-            'text': annotation.text,
-          };
-
-          // nzidou entity lel liste
-          entities.add(entityData);
-        }
-      }
-
-      debugPrint('Extracted ${entities.length} entities from text');
-      return entities;
-    } catch (e) {
-      // ken extraction tfشل, nرجعou liste fergha
-      debugPrint('Error extracting entities: $e');
-      return [];
     }
+
+    debugPrint('Extracted ${entities.length} entities from text');
+    return entities;
   }
 
   // t7awel EntityType mte3 ML Kit l string understandable
@@ -100,7 +77,12 @@ class EntityExtractionService {
 
   // nsakrou extractor bech ma يصيرch memory leak
   Future<void> dispose() async {
-    await _extractor?.close();
+    final extractor = _extractor;
     _extractor = null;
+    try {
+      await extractor?.close();
+    } catch (_) {
+      debugPrint('Unable to release the ML Kit entity extractor.');
+    }
   }
 }

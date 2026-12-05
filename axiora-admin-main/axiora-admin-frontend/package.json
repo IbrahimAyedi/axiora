@@ -1,0 +1,54 @@
+{
+  "name": "axiora-admin-frontend",
+  "version": "0.0.0",
+  "scripts": {
+    "ng": "ng",
+    "start": "ng serve",
+    "build": "ng build",
+    "watch": "ng build --watch --configuration development",
+    "test": "ng test",
+    "test:emulator:auth": "node scripts/emulator-auth-check.mjs",
+    "test:emulator:queue": "node scripts/emulator-queue-check.mjs",
+    "test:emulator:evidence": "node scripts/emulator-evidence-check.mjs",
+    "test:emulator:decision": "node scripts/emulator-admin-decision-check.mjs",
+    "test:emulator:insurance": "node scripts/emulator-insurance-change-check.mjs",
+    "test:emulator:users": "node scripts/emulator-user-directory-check.mjs",
+    "test:emulator:notifications": "node scripts/emulator-admin-notification-check.mjs",
+    "test:emulator:dashboard": "node scripts/emulator-admin-dashboard-check.mjs",
+    "test:browser:auth": "node scripts/browser-auth-check.mjs",
+    "test:browser:queue": "node scripts/browser-queue-check.mjs",
+    "test:browser:evidence": "node scripts/browser-evidence-check.mjs",
+    "test:browser:decision": "node scripts/browser-admin-decision-check.mjs",
+    "test:browser:insurance": "node scripts/browser-insurance-change-check.mjs",
+    "test:browser:users": "node scripts/browser-user-directory-check.mjs",
+    "test:browser:notifications": "node scripts/browser-admin-notification-check.mjs",
+    "test:browser:dashboard": "node scripts/browser-admin-dashboard-check.mjs",
+    "test:config": "node scripts/firebase-config-check.mjs",
+    "test:security": "node scripts/security-config-check.mjs"
+  },
+  "private": true,
+  "packageManager": "npm@11.6.1",
+  "dependencies": {
+    "@angular/common": "^21.2.25",
+    "@angular/compiler": "^21.2.25",
+    "@angular/core": "^21.2.25",
+    "@angular/forms": "^21.2.25",
+    "@angular/platform-browser": "^21.2.25",
+    "@angular/router": "^21.2.25",
+    "firebase": "^12.19.0",
+    "rxjs": "~7.8.0",
+    "tslib": "^2.3.0"
+  },
+  "devDependencies": {
+    "@angular/build": "^21.2.26",
+    "@angular/cli": "^21.2.26",
+    "@angular/compiler-cli": "^21.2.25",
+    "jsdom": "^28.0.0",
+    "prettier": "^3.8.1",
+    "typescript": "~5.9.2",
+    "vitest": "^4.0.8"
+  },
+  "overrides": {
+    "@grpc/grpc-js": "1.14.6"
+  }
+}

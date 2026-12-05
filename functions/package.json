@@ -1,0 +1,30 @@
+{
+  "name": "axiora-functions",
+  "version": "1.0.0",
+  "description": "Firebase Cloud Functions for AXIORA Smart Constat",
+  "main": "lib/index.js",
+  "engines": {
+    "node": "22"
+  },
+  "scripts": {
+    "build": "tsc",
+    "serve": "npm run build && firebase emulators:start --config ../firebase.qa.json --project demo-axiora-01 --only auth,firestore,functions,storage",
+    "shell": "npm run build && firebase functions:shell --config ../firebase.qa.json --project demo-axiora-01",
+    "start": "npm run shell",
+    "logs": "firebase functions:log",
+    "test": "npm run build && node --test test/unit/**/*.test.js",
+    "test:integration": "node --test --test-concurrency=1 test/integration/**/*.test.js"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "dependencies": {
+    "firebase-admin": "^13.0.2",
+    "firebase-functions": "^6.2.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.5",
+    "typescript": "^5.7.3"
+  },
+  "private": true
+}

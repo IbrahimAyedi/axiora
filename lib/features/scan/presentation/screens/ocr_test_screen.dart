@@ -1,9 +1,11 @@
+import '../../../../core/widgets/document_vision_consent.dart';
 import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:image_picker/image_picker.dart';
+import '../../../../core/widgets/axiora_image_picker.dart';
 import '../../../../core/models/ocr_result.dart';
-import '../../../../core/providers/ocr_provider.dart';
+import '../../../../core/services/document_ai_service.dart';
 
 class OcrTestScreen extends ConsumerStatefulWidget {
   const OcrTestScreen({super.key});
@@ -21,7 +23,7 @@ class _OcrTestScreenState extends ConsumerState<OcrTestScreen> {
   String _selectedDocType = 'carte_grise'; // carte_grise or driver_license
   String? _errorMessage;
 
-  final ImagePicker _imagePicker = ImagePicker();
+  final _imagePicker = AxioraImagePicker();
 
   @override
   Widget build(BuildContext context) {
@@ -404,7 +406,7 @@ class _OcrTestScreenState extends ConsumerState<OcrTestScreen> {
 
   Future<void> _pickFromCamera() async {
     try {
-      final file = await _imagePicker.pickImage(source: ImageSource.camera);
+      final file = await _imagePicker.pickImage(context, source: ImageSource.camera);
       if (file != null) {
         setState(() {
           _selectedImage = File(file.path);
@@ -420,7 +422,7 @@ class _OcrTestScreenState extends ConsumerState<OcrTestScreen> {
 
   Future<void> _pickFromGallery() async {
     try {
-      final file = await _imagePicker.pickImage(source: ImageSource.gallery);
+      final file = await _imagePicker.pickImage(context, source: ImageSource.gallery);
       if (file != null) {
         setState(() {
           _selectedImage = File(file.path);
@@ -443,23 +445,31 @@ class _OcrTestScreenState extends ConsumerState<OcrTestScreen> {
     });
 
     try {
-      final ocrService = ref.read(ocrServiceProvider);
+      final accepted = await confirmConfiguredDocumentVision(
+        context,
+        image: _selectedImage!,
+        directDocumentAi: true,
+      );
+      if (!mounted) return;
+      if (!accepted) {
+        setState(() => _isProcessing = false);
+        return;
+      }
 
-      // Process with OCR
-      final result = await ocrService.recognizeFromFile(_selectedImage!);
-      setState(() {
-        _ocrResult = result;
-      });
+      final documentAi = ref.read(documentAiServiceProvider);
 
-      // Parse based on document type
       if (_selectedDocType == 'carte_grise') {
-        final vehicleData = ocrService.parseVehicleDocument(result);
+        final vehicleData = await documentAi.extractVehicleRegistration(
+          _selectedImage!,
+        );
         setState(() {
           _vehicleData = vehicleData;
           _driverData = null;
         });
       } else {
-        final driverData = ocrService.parseDriverLicense(result);
+        final driverData = await documentAi.extractDriverLicense(
+          _selectedImage!,
+        );
         setState(() {
           _driverData = driverData;
           _vehicleData = null;

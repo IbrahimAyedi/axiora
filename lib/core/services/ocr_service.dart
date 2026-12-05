@@ -1,19 +1,111 @@
 import 'dart:io';
+import 'dart:convert';
+import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
 import 'package:google_mlkit_text_recognition/google_mlkit_text_recognition.dart';
+import 'package:image/image.dart' as img;
 
+import '../models/insurance_ocr_response.dart';
 import '../models/ocr_result.dart';
+import 'insurance_ocr_adapter.dart';
+import 'ocr_text_cleaner.dart';
+import 'tunisian_license_parser.dart';
+import 'tunisian_insurance_parser.dart';
+
+enum LocalDocumentOcrFailure implements Exception { noFields, wrongType }
+
+abstract interface class DocumentScanner {
+  Future<DriverLicenseData> readDriverLicense(File image);
+  Future<VehicleDocumentData> readVehicleRegistration(File image);
+  Future<InsuranceOcrResponse> readInsurance(File image);
+}
+
 // service principal mte3 OCR
 // yesta3mel Google ML Kit Text Recognition bech ya9ra text men image
 // ba3ed yparse raw text l data structured: carte grise, assurance, permis
-class OcrService {
+class OcrService implements DocumentScanner {
   final TextRecognizer _textRecognizer = TextRecognizer();
 
+  Future<DriverLicenseData> readDriverLicense(File image) async {
+    final text = await recognizeFromFile(image);
+    _checkDocumentTitle(text.rawText, 'driving_license');
+    final data = parseDriverLicense(text);
+    if ([
+      data.firstName,
+      data.lastName,
+      data.licenseNumber,
+      data.nationalId,
+      data.dateOfBirth,
+      data.birthPlace,
+      data.issueDate,
+      data.expiryDate,
+      data.category,
+    ].every((value) => value == null || value.trim().isEmpty)) {
+      throw LocalDocumentOcrFailure.noFields;
+    }
+    return data;
+  }
+
+  Future<VehicleDocumentData> readVehicleRegistration(File image) async {
+    final data = await extractVehicleDocument(image);
+    _checkDocumentTitle(data.rawText, 'vehicle_registration');
+    if ([
+      data.plateNumber,
+      data.vin,
+      data.brand,
+      data.model,
+    ].every((value) => value == null || value.trim().isEmpty)) {
+      throw LocalDocumentOcrFailure.noFields;
+    }
+    return data;
+  }
+
+  Future<InsuranceOcrResponse> readInsurance(File image) async {
+    final text = await recognizeFromFile(image);
+    _checkDocumentTitle(text.rawText, 'insurance');
+    final data = parseInsuranceDocument(OcrTextCleaner.clean(text));
+    final fields = InsuranceOcrAdapter.localFields(data);
+    if (!InsuranceOcrAdapter.hasMeaningfulExtraction(fields)) {
+      throw LocalDocumentOcrFailure.noFields;
+    }
+    return InsuranceOcrResponse(
+      success: true,
+      documentType: 'insurance',
+      fields: InsuranceOcrFields.fromJson(fields),
+      confidence: data.confidence,
+      engine: 'mlkit-local',
+    );
+  }
+
+  // Reject a conflicting heading when it is legible. Cropped or worn
+  // documents can lack a heading and still supply fields for human review.
+  static void _checkDocumentTitle(String? text, String expectedType) {
+    if (text == null) return;
+    final titles = {
+      'driving_license': r'PERMIS\s+DE\s+CONDUIRE|DRIVING\s+LICEN[CS]E',
+      'vehicle_registration':
+          r"CERTIFICAT\s+D['’ ]\s*IMMATRICULATION|CARTE\s+GRISE",
+      'insurance': r"ATTESTATION\s+D['’ ]\s*ASSURANCE",
+    };
+    final detected = titles.entries.where((entry) {
+      return RegExp(
+        '^\\s*(?:${entry.value})\\s*[:.]*\\s*\$',
+        caseSensitive: false,
+        multiLine: true,
+      ).hasMatch(text);
+    }).map((entry) => entry.key).toList();
+    if (detected.length == 1 && detected.single != expectedType) {
+      throw LocalDocumentOcrFailure.wrongType;
+    }
+  }
+
   /// Recognize text from image file
-  Future<OcrTextResult> recognizeFromFile(File imageFile) async {
+  Future<OcrTextResult> recognizeFromFile(File imageFile) =>
+      recognizeInputImage(InputImage.fromFile(imageFile));
+
+  Future<OcrTextResult> recognizeInputImage(InputImage inputImage) async {
     try {
-      final inputImage = InputImage.fromFile(imageFile);
       final recognizedText = await _textRecognizer.processImage(inputImage);
 
       final lines = recognizedText.blocks
@@ -27,10 +119,122 @@ class OcrService {
         rawText: rawText,
         lines: lines,
         processedAt: DateTime.now(),
+        positionedElements: [
+          for (final block in recognizedText.blocks.asMap().entries)
+            for (final line in block.value.lines)
+              for (final element in line.elements)
+                OcrTextLine(
+                  text: element.text,
+                  left: element.boundingBox.left,
+                  top: element.boundingBox.top,
+                  width: element.boundingBox.width,
+                  height: element.boundingBox.height,
+                  angle: element.angle,
+                  confidence: element.confidence,
+                  blockIndex: block.key,
+                  symbols: [
+                    for (final symbol in element.symbols)
+                      OcrTextLine(
+                        text: symbol.text,
+                        left: symbol.boundingBox.left,
+                        top: symbol.boundingBox.top,
+                        width: symbol.boundingBox.width,
+                        height: symbol.boundingBox.height,
+                        angle: symbol.angle,
+                        confidence: symbol.confidence,
+                      ),
+                  ],
+                ),
+        ],
+        positionedLines: [
+          for (final block in recognizedText.blocks.asMap().entries)
+            for (final line in block.value.lines)
+              OcrTextLine(
+                text: line.text,
+                left: line.boundingBox.left,
+                top: line.boundingBox.top,
+                width: line.boundingBox.width,
+                height: line.boundingBox.height,
+                angle: line.angle,
+                confidence: line.confidence,
+                blockIndex: block.key,
+              ),
+        ],
       );
     } catch (e) {
       throw Exception('Error processing image: $e');
     }
+  }
+
+  /// Retry incomplete cards at right angles without replacing readable fields.
+  Future<VehicleDocumentData> extractVehicleDocument(File imageFile) async {
+    var data = parseVehicleDocument(
+      OcrTextCleaner.clean(await recognizeFromFile(imageFile)),
+    );
+    bool complete() => [
+      data.plateNumber,
+      data.brand,
+      data.model,
+      data.vin,
+    ].every((value) => value != null && value.trim().isNotEmpty);
+    if (complete()) return data;
+
+    Directory? temporary;
+    try {
+      final bytes = await imageFile.readAsBytes();
+      temporary = await Directory.systemTemp.createTemp('vehicle_ocr_');
+      for (final angle in [90, 270]) {
+        final rotatedBytes = await compute(_rotateVehicleImage, (bytes, angle));
+        if (rotatedBytes == null) break;
+        final rotated = File('${temporary.path}/rotation_$angle.jpg');
+        await rotated.writeAsBytes(rotatedBytes, flush: true);
+        final next = parseVehicleDocument(
+          OcrTextCleaner.clean(await recognizeFromFile(rotated)),
+        );
+        // Readings of a different VIN must never supply this vehicle's fields.
+        if (data.vin != null && next.vin != null && data.vin != next.vin) {
+          continue;
+        }
+        final plate = data.plateNumber ?? next.plateNumber;
+        final brand = data.brand ?? next.brand;
+        final manufacturerType = data.manufacturerType ?? next.manufacturerType;
+        final model = data.model ??
+            (next.model?.toUpperCase() == manufacturerType?.toUpperCase()
+                ? null
+                : next.model);
+        final vin = data.vin ?? next.vin;
+        data = VehicleDocumentData(
+          ownerName: data.ownerName ?? next.ownerName,
+          plateNumber: plate,
+          vin: vin,
+          registrationNumber:
+              data.registrationNumber ?? next.registrationNumber,
+          brand: brand,
+          model: model,
+          manufacturerType: manufacturerType,
+          registrationDate: data.registrationDate ?? next.registrationDate,
+          rawText: data.rawText,
+          confidence:
+              [
+                plate,
+                brand,
+                model,
+                vin,
+              ].where((value) => value != null && value.isNotEmpty).length /
+              4,
+        );
+        if (complete()) break;
+      }
+    } catch (_) {
+      // A failed optional pass must preserve the readable original fields.
+    } finally {
+      if (temporary != null) {
+        try {
+          await temporary.delete(recursive: true);
+        } catch (_) {}
+      }
+    }
+    return data;
   }
 
   /// Extract structured vehicle data from OCR text (Tunisian carte grise)
@@ -41,11 +245,7 @@ class OcrService {
         .where((line) => line.isNotEmpty)
         .toList();
 
-    if (kDebugMode) {
-      debugPrint('RAW CARTE GRISE OCR TEXT START');
-      debugPrint(rawText);
-      debugPrint('RAW CARTE GRISE OCR TEXT END');
-    }
+    // Part 6 privacy: raw OCR text is never logged (debug builds included).
 
     String? ownerName;
     String? ownerCin;
@@ -53,7 +253,6 @@ class OcrService {
     String? vin;
     String? registrationNumber;
     String? brand;
-    String? model;
     String? vehicleType;
     String? registrationDate;
 
@@ -62,12 +261,58 @@ class OcrService {
 
     // Extract brand (Constructeur / الصانع) - pass VIN to exclude fragments
     brand = _carteGriseExtractBrand(lines, vin);
+    brand = _readablePositionedValue(brand, ocrResult.positionedLines);
 
-    // Extract model (Type commercial / النوع التجاري) - pass VIN to exclude fragments
-    model = _carteGriseExtractModel(lines, vin);
+    final modelOnLabel = _carteGriseInlineValue(
+      lines,
+      _commercialModelLabel,
+      vin,
+      brand,
+    );
+    // On bilingual cards the left-hand value has its own box. OCR can append
+    // fragments from the neighboring column to the printed label.
+    final manufacturerType =
+        _carteGrisePositionedValue(
+          ocrResult.positionedLines,
+          _manufacturerTypeLabel,
+          _commercialModelLabel,
+          vin,
+          brand,
+        ) ??
+        _carteGriseInlineValue(lines, _manufacturerTypeLabel, vin, brand) ??
+        _carteGriseFollowingValue(
+          lines,
+          _manufacturerTypeLabel,
+          vin,
+          brand,
+          excluded: modelOnLabel,
+        );
+    final model = (modelOnLabel?.toUpperCase() == manufacturerType?.toUpperCase()
+            ? null
+            : modelOnLabel) ??
+        _carteGrisePositionedValue(
+          ocrResult.positionedLines,
+          _commercialModelLabel,
+          _manufacturerTypeLabel,
+          vin,
+          brand,
+          excluded: manufacturerType,
+        ) ??
+        _readablePositionedValue(
+          _carteGriseFollowingValue(
+            lines,
+            _commercialModelLabel,
+            vin,
+            brand,
+            excluded: manufacturerType,
+          ),
+          ocrResult.positionedLines,
+        );
 
     // Extract plate number (Tunisian format) - pass VIN to exclude fragments
-    plateNumber = _carteGriseExtractPlateNumber(rawText, lines, vin);
+    plateNumber =
+        _carteGriseExtractPlateNumber(rawText, lines, vin) ??
+        _carteGriseExtractPositionedPlate(ocrResult.positionedLines, vin);
 
     // Extract owner name (Nom et Prénom / الاسم واللقب)
     ownerName = _carteGriseExtractOwnerName(lines);
@@ -90,15 +335,21 @@ class OcrService {
     double confidence = extractedFields / 4.0;
 
     if (kDebugMode) {
-      debugPrint('Extracted carte grise fields:');
-      debugPrint('  vin: $vin');
-      debugPrint('  brand: $brand');
-      debugPrint('  model: $model');
-      debugPrint('  plateNumber: $plateNumber');
-      debugPrint('  ownerName: $ownerName');
-      debugPrint('  ownerCin: $ownerCin');
-      debugPrint('  vehicleType: $vehicleType');
-      debugPrint('  registrationDate: $registrationDate');
+      debugPrint('Carte grise parse completed:');
+      debugPrint('  vin: ${vin != null ? "present" : "absent"}');
+      debugPrint('  brand: ${brand != null ? "present" : "absent"}');
+      debugPrint('  model: ${model != null ? "present" : "absent"}');
+      debugPrint(
+        '  plateNumber: ${plateNumber != null ? "present" : "absent"}',
+      );
+      debugPrint('  ownerName: ${ownerName != null ? "present" : "absent"}');
+      debugPrint('  ownerCin: ${ownerCin != null ? "present" : "absent"}');
+      debugPrint(
+        '  vehicleType: ${vehicleType != null ? "present" : "absent"}',
+      );
+      debugPrint(
+        '  registrationDate: ${registrationDate != null ? "present" : "absent"}',
+      );
       debugPrint('  confidence: $confidence');
     }
 
@@ -109,6 +360,7 @@ class OcrService {
       registrationNumber: registrationNumber,
       brand: brand,
       model: model,
+      manufacturerType: manufacturerType,
       registrationDate: registrationDate,
       rawText: ocrResult.rawText,
       confidence: confidence,
@@ -117,17 +369,17 @@ class OcrService {
 
   /// Extract structured insurance document data from OCR text (Tunisian attestation d'assurance)
   InsuranceDocumentData parseInsuranceDocument(OcrTextResult ocrResult) {
-    final rawText = ocrResult.rawText;
+    final fields = parseTunisianInsuranceFields(
+      ocrResult,
+      trace:
+          kDebugMode && const bool.fromEnvironment('INSURANCE_OCR_DIAGNOSTICS')
+          ? (event) => debugPrint('INSURANCE_OCR ${jsonEncode(event)}')
+          : null,
+    );
     final lines = ocrResult.lines
         .map((line) => line.trim())
         .where((line) => line.isNotEmpty)
         .toList();
-
-    if (kDebugMode) {
-      debugPrint('RAW ASSURANCE OCR TEXT START');
-      debugPrint(rawText);
-      debugPrint('RAW ASSURANCE OCR TEXT END');
-    }
 
     String? insuranceNumber;
     String? companyName;
@@ -142,30 +394,29 @@ class OcrService {
     String? vehicleModel;
 
     // Extract insurance number (near Attestation d'Assurance / شهادة تأمين)
-    insuranceNumber = _insuranceExtractInsuranceNumber(rawText, lines);
+    insuranceNumber = fields['attestation'];
 
     // Extract company name (Entreprise d'Assurance / مؤسسة التأمين)
-    companyName = _insuranceExtractCompanyName(lines);
+    companyName = fields['company'];
 
     // Extract policy holder name (Assuré / Participant / المؤمن له)
-    policyHolderName = _insuranceExtractPolicyHolderName(lines);
+    policyHolderName = fields['name'];
 
     // Extract policy type / usage (Usage / الاستعمال)
     policyType = _insuranceExtractPolicyType(lines);
 
     // Extract contract number (Contrat N° / عدد العقد)
-    contractNumber = _insuranceExtractContractNumber(lines);
+    contractNumber = fields['contract'];
 
     // Extract validity dates (Validité Du/Au / من/إلى)
-    final validityDates = _insuranceExtractValidityDates(lines);
-    validFrom = validityDates['from'];
-    validTo = validityDates['to'];
+    validFrom = fields['from'];
+    validTo = fields['to'];
 
     // Extract vehicle information (optional)
-    vehicleBrand = _insuranceExtractVehicleBrand(lines);
-    vehicleModel = _insuranceExtractVehicleModel(lines);
-    vin = _insuranceExtractVehicleVin(lines);
-    vehiclePlate = _insuranceExtractVehiclePlate(lines);
+    vehicleBrand = fields['make'];
+    vehicleModel = fields['type'];
+    vin = fields['vin'];
+    vehiclePlate = fields['plate'];
 
     // Calculate confidence based on extracted fields
     int extractedFields = 0;
@@ -175,26 +426,11 @@ class OcrService {
     if (policyType != null) extractedFields++;
     double confidence = extractedFields / 4.0;
 
-    if (kDebugMode) {
-      debugPrint('Extracted insurance fields:');
-      debugPrint('  insuranceNumber: $insuranceNumber');
-      debugPrint('  companyName: $companyName');
-      debugPrint('  policyHolderName: $policyHolderName');
-      debugPrint('  policyType: $policyType');
-      debugPrint('  contractNumber: $contractNumber');
-      debugPrint('  validFrom: $validFrom');
-      debugPrint('  validTo: $validTo');
-      debugPrint('  vehicleBrand: $vehicleBrand');
-      debugPrint('  vehicleModel: $vehicleModel');
-      debugPrint('  vin: $vin');
-      debugPrint('  vehiclePlate: $vehiclePlate');
-      debugPrint('  confidence: $confidence');
-    }
-
     return InsuranceDocumentData(
       insuranceNumber: insuranceNumber,
       companyName: companyName,
       policyHolderName: policyHolderName,
+      insuredAddress: fields['address'],
       policyType: policyType,
       contractNumber: contractNumber,
       validFrom: validFrom,
@@ -208,207 +444,30 @@ class OcrService {
     );
   }
 
-  /// Extract structured driver license data from OCR text
+  /// Extract structured driver license data using ML Kit line positions.
   DriverLicenseData parseDriverLicense(OcrTextResult ocrResult) {
-    final rawText = ocrResult.rawText;
-    final searchableText = _normalizeForSearch(rawText);
-    final lines = ocrResult.lines
-        .map((line) => line.trim())
-        .where((line) => line.isNotEmpty)
-        .toList();
-    final numberedFields = _extractNumberedFields(rawText, lines);
-    final layout = _detectTunisianLicenseLayout(numberedFields, rawText);
-    final nationalIdCandidates = _nationalIdCandidatesFromText(rawText);
-    final rawLicenseCandidates = _rawTunisianLicenseCandidates(
-      rawText,
-      excludedCompactValues: nationalIdCandidates,
-    );
-    final licenseCandidates = rawLicenseCandidates
-        .map((candidate) => candidate.normalized)
-        .toSet()
-        .toList();
-
-    if (kDebugMode) {
-      debugPrint('RAW OCR TEXT START');
-      debugPrint(rawText);
-      debugPrint('RAW OCR TEXT END');
-      debugPrint('detected layout: ${layout.name}');
-      debugPrint('extracted marker fields map: $numberedFields');
-      debugPrint('field 5 raw value: ${numberedFields['5'] ?? '<missing>'}');
+    final data = parseTunisianDriverLicense(ocrResult);
+    if (kDebugMode && const bool.fromEnvironment('AXIORA_PERMIS_OCR_TRACE')) {
+      for (final row in describeTunisianLicenseOcr(ocrResult)) {
+        debugPrint('Permis ML Kit: $row');
+      }
+      final found = [
+        if (data.lastName != null) '1',
+        if (data.firstName != null) '2',
+        if (data.dateOfBirth != null) '3-date',
+        if (data.birthPlace != null) '3-place',
+        if (data.issueDate != null) '4a',
+        if (data.expiryDate != null) '4b',
+        if (data.nationalId != null) '4d',
+        if (data.licenseNumber != null) '5',
+        if (data.category != null) '9',
+      ];
       debugPrint(
-        'raw license candidates: '
-        '${rawLicenseCandidates.map((candidate) => candidate.raw).toList()}',
-      );
-      debugPrint('normalized license candidates: $licenseCandidates');
-      debugPrint('CIN candidates: $nationalIdCandidates');
-    }
-
-    String? fullName;
-    String? firstName;
-    String? lastName;
-    String? dateOfBirth;
-    String? birthPlace;
-    String? licenseNumber;
-    String? nationalId;
-    String? issueDate;
-    String? issuingCountry;
-    String? issuingAuthority;
-    String? expiryDate;
-    String? address;
-    String? category;
-
-    switch (layout) {
-      case _TunisianLicenseLayout.newFormat:
-        lastName = _nameFromNumberedField(numberedFields['1']);
-        firstName = _nameFromNumberedField(numberedFields['2']);
-        final nameFallback = _newLayoutNameFallback(
-          lines: lines,
-          firstName: firstName,
-          lastName: lastName,
-          birthPlace: _placeFromDateField(numberedFields['3']),
-        );
-        firstName ??= nameFallback.firstName;
-        lastName ??= nameFallback.lastName;
-        fullName = _combineName(firstName, lastName);
-        dateOfBirth = _dateFromText(numberedFields['3']);
-        birthPlace = _placeFromDateField(numberedFields['3']);
-        issueDate = _dateFromText(numberedFields['4a']);
-        expiryDate = _dateFromText(numberedFields['4b']);
-        issuingAuthority = _plainTextFromNumberedField(numberedFields['4c']);
-        nationalId =
-            _nationalIdFromNumberedField(numberedFields['4d']) ??
-            _firstOrNull(nationalIdCandidates) ??
-            _nationalIdNearLabel(lines);
-        licenseNumber =
-            _firstOrNull(licenseCandidates) ??
-            _licenseFromNumberedField(numberedFields['5']) ??
-            _licenseNearLabel(lines);
-        category = _categoryFromNumberedField(numberedFields['9']);
-        break;
-      case _TunisianLicenseLayout.oldFormat:
-        licenseNumber =
-            _licenseFromNumberedField(numberedFields['1']) ??
-            _licenseNearLabel(lines);
-        issueDate = _dateFromText(numberedFields['2']);
-        lastName = _nameFromNumberedField(numberedFields['3']);
-        firstName = _nameFromNumberedField(numberedFields['4']);
-        fullName = _combineName(firstName, lastName);
-        birthPlace = _plainTextFromNumberedField(numberedFields['5']);
-        nationalId =
-            _nationalIdFromNumberedField(numberedFields['6']) ??
-            _nationalIdNearLabel(lines);
-        address = _plainTextFromNumberedField(numberedFields['7']);
-        category = _categoryFromNumberedField(numberedFields['8']);
-        break;
-    }
-
-    lastName ??= _nameNearLabel(lines, const [
-      'NOM',
-      'SURNAME',
-      'LAST NAME',
-      'FAMILY NAME',
-      '\u0627\u0644\u0644\u0642\u0628',
-    ]);
-    firstName ??= _nameNearLabel(lines, const [
-      'PRENOM',
-      'PRENOMS',
-      'FIRST NAME',
-      'GIVEN NAME',
-      '\u0627\u0644\u0627\u0633\u0645',
-    ]);
-
-    fullName ??=
-        _combineName(firstName, lastName) ??
-        _nameNearLabel(lines, const [
-          'NOM ET PRENOM',
-          'NOM PRENOM',
-          'FULL NAME',
-          'NAME',
-          '\u0627\u0644\u0627\u0633\u0645 \u0627\u0644\u0643\u0627\u0645\u0644',
-        ]);
-
-    dateOfBirth ??= _dateNearLabel(lines, const [
-      'DATE DE NAISSANCE',
-      'NAISSANCE',
-      'NE LE',
-      'NEE LE',
-      'BIRTH',
-      'DATE OF BIRTH',
-      'DOB',
-      '\u062a\u0627\u0631\u064a\u062e \u0627\u0644\u0627\u0632\u062f\u064a\u0627\u062f',
-      '\u062a\u0627\u0631\u064a\u062e \u0627\u0644\u0645\u064a\u0644\u0627\u062f',
-    ]);
-    expiryDate ??= _dateNearLabel(lines, const [
-      'DATE D EXPIRATION',
-      'EXPIRATION',
-      'EXPIRY',
-      'EXPIRE',
-      'VALIDITE',
-      'VALID UNTIL',
-      '4B',
-      '\u0627\u0644\u0635\u0644\u0627\u062d\u064a\u0629',
-    ]);
-    if (searchableText.contains('FRANCE') ||
-        RegExp(r'\bFR\b').hasMatch(searchableText)) {
-      issuingCountry = 'FR';
-    } else if (searchableText.contains('MAROC') ||
-        searchableText.contains('MOROCCO')) {
-      issuingCountry = 'MA';
-    } else if (searchableText.contains('ALGERIE') ||
-        searchableText.contains('ALGERIA')) {
-      issuingCountry = 'DZ';
-    } else if (searchableText.contains('TUNISIE') ||
-        searchableText.contains('TUNISIA')) {
-      issuingCountry = 'TN';
-    }
-
-    // Calculate confidence
-    int extractedFields = 0;
-    if (fullName != null) extractedFields++;
-    if (licenseNumber != null) extractedFields++;
-    if (nationalId != null) extractedFields++;
-    if (dateOfBirth != null) extractedFields++;
-    double confidence = extractedFields / 4.0;
-
-    final driverData = DriverLicenseData(
-      fullName: fullName,
-      firstName: firstName,
-      lastName: lastName,
-      dateOfBirth: dateOfBirth,
-      birthPlace: birthPlace,
-      licenseNumber: licenseNumber,
-      nationalId: nationalId,
-      issueDate: issueDate,
-      issuingCountry: issuingCountry,
-      issuingAuthority: issuingAuthority,
-      expiryDate: expiryDate,
-      address: address,
-      category: category,
-      rawText: ocrResult.rawText,
-      confidence: confidence,
-    );
-
-    if (kDebugMode) {
-      debugPrint('selected license candidate: $licenseNumber');
-      debugPrint(
-        'final DriverLicenseData values: '
-        'fullName=${driverData.fullName}, '
-        'firstName=${driverData.firstName}, '
-        'lastName=${driverData.lastName}, '
-        'licenseNumber=${driverData.licenseNumber}, '
-        'nationalId=${driverData.nationalId}, '
-        'dateOfBirth=${driverData.dateOfBirth}, '
-        'birthPlace=${driverData.birthPlace}, '
-        'issueDate=${driverData.issueDate}, '
-        'expiryDate=${driverData.expiryDate}, '
-        'issuingAuthority=${driverData.issuingAuthority}, '
-        'address=${driverData.address}, '
-        'category=${driverData.category}, '
-        'confidence=${driverData.confidence}',
+        'Permis parsing: fields=$found uncertain=${data.uncertainFields} '
+        'score=${data.confidence}',
       );
     }
-
-    return driverData;
+    return data;
   }
 
   /// Dispose resources
@@ -420,6 +479,232 @@ class OcrService {
 // ============================================================================
 // Carte Grise (Vehicle Registration) Parsing Helper Functions
 // ============================================================================
+
+Uint8List? _rotateVehicleImage((Uint8List, int) input) {
+  final decoded = img.decodeImage(input.$1);
+  if (decoded == null) return null;
+  var upright = img.bakeOrientation(decoded);
+  if (math.max(upright.width, upright.height) > 2200) {
+    upright = img.copyResize(
+      upright,
+      width: upright.width >= upright.height ? 2200 : null,
+      height: upright.height > upright.width ? 2200 : null,
+    );
+  }
+  return img.encodeJpg(img.copyRotate(upright, angle: input.$2), quality: 95);
+}
+
+String? _readablePositionedValue(String? value, List<OcrTextLine> lines) {
+  if (value == null) return null;
+  final sources = lines
+      .where(
+        (line) => _normalizeForSearch(line.text) == _normalizeForSearch(value),
+      )
+      .toList();
+  if (sources.isNotEmpty &&
+      sources.every(
+        (line) => line.confidence != null && line.confidence! < 0.8,
+      )) {
+    return null;
+  }
+  return value;
+}
+
+final _commercialModelLabel = RegExp(
+  r'^(?:TYPE COMMERCIAL|MODELE?|النوع التجاري)(?=$|[^A-Z0-9])',
+);
+final _manufacturerTypeLabel = RegExp(
+  r'^(?:(?:TYPE|IYPE|LYPE) CONS[A-Z]{4,12}|نوع الصانع)(?=$|[^A-Z0-9])',
+);
+
+double? _carteGriseLabelDistance(OcrTextLine label, OcrTextLine value) {
+  if (identical(label, value)) return null;
+  final angle = (label.angle ?? 0) * math.pi / 180;
+  final cosine = math.cos(angle);
+  final sine = math.sin(angle);
+  final thickness = sine.abs() * label.width + cosine.abs() * label.height;
+  if (thickness <= 0) return null;
+  if (value.angle != null) {
+    final delta = (value.angle! - (label.angle ?? 0)).abs() % 180;
+    if (math.min(delta, 180 - delta) > 15) return null;
+  }
+  final dx = value.left + value.width / 2 - label.left - label.width / 2;
+  final dy = value.top + value.height / 2 - label.top - label.height / 2;
+  final along = (dx * cosine + dy * sine).abs() / thickness;
+  final across = (-dx * sine + dy * cosine).abs() / thickness;
+  return along <= 10 && across <= 2.5 ? along + across * 2 : null;
+}
+
+bool _isCarteGriseModelValue(String value, String? vin, String? brand) =>
+    RegExp(r'^[A-Za-z0-9][A-Za-z0-9 ./-]{0,24}$').hasMatch(value) &&
+    !RegExp(r'^\d{4}[./-]').hasMatch(value) &&
+    _isValidModelCandidate(value, vin, {?brand});
+
+String? _carteGrisePositionedValue(
+  List<OcrTextLine> lines,
+  RegExp field,
+  RegExp other,
+  String? vin,
+  String? brand, {
+  String? excluded,
+}) {
+  final labels = lines.where(
+    (line) => field.hasMatch(_normalizeForSearch(line.text)),
+  );
+  final otherLabels = lines.where(
+    (line) => other.hasMatch(_normalizeForSearch(line.text)),
+  ).toList();
+  String? result;
+  var best = double.infinity;
+  for (final label in labels) {
+    for (final line in lines) {
+      final value = line.text.trim();
+      if (value.toUpperCase() == excluded?.toUpperCase() ||
+          (line.confidence ?? 1) < 0.8 ||
+          !_isCarteGriseModelValue(value, vin, brand)) {
+        continue;
+      }
+      final score = _carteGriseLabelDistance(label, line);
+      if (score == null || score >= best || otherLabels.any((otherLabel) {
+        final otherScore = _carteGriseLabelDistance(otherLabel, line);
+        return otherScore != null && otherScore <= score;
+      })) {
+        continue;
+      }
+      result = value;
+      best = score;
+    }
+  }
+  return result;
+}
+
+String? _carteGriseInlineValue(
+  List<String> lines,
+  RegExp field,
+  String? vin,
+  String? brand,
+) {
+  for (final line in lines) {
+    final normalized = _normalizeForSearch(line);
+    final label = field.firstMatch(normalized);
+    if (label == null) continue;
+    final value = _valueAfterLabel(line, normalized, label.group(0)!);
+    if (value != null && _isCarteGriseModelValue(value, vin, brand)) return value;
+  }
+  return null;
+}
+
+String? _carteGriseFollowingValue(
+  List<String> lines,
+  RegExp field,
+  String? vin,
+  String? brand, {
+  String? excluded,
+}) {
+  for (var i = 0; i + 1 < lines.length; i++) {
+    final normalized = _normalizeForSearch(lines[i]);
+    final label = field.firstMatch(normalized);
+    if (label == null ||
+        _valueAfterLabel(lines[i], normalized, label.group(0)!) != null) {
+      continue;
+    }
+    final value = lines[i + 1];
+    if (value.toUpperCase() != excluded?.toUpperCase() &&
+        _isCarteGriseModelValue(value, vin, brand)) {
+      return value;
+    }
+  }
+  return null;
+}
+
+String _plateDigits(String text) => String.fromCharCodes(
+  text.trim().runes.map((rune) {
+    if (rune >= 0x0660 && rune <= 0x0669) return rune - 0x0660 + 48;
+    if (rune >= 0x06f0 && rune <= 0x06f9) return rune - 0x06f0 + 48;
+    return rune;
+  }),
+);
+
+String? _carteGriseExtractPositionedPlate(
+  List<OcrTextLine> lines,
+  String? vin,
+) {
+  final labels = lines.where((line) {
+    final text = line.text.toUpperCase();
+    return !text.contains('CERTIFICAT') &&
+        RegExp(
+          r'IMMATRICULATION|^N.{0,10}IMM|PLAQUE|REGISTRATION\s*(?:NO|NUMBER)|رقم التسجيل',
+        ).hasMatch(text);
+  }).toList();
+  if (labels.isEmpty) return null;
+
+  final numbers = lines
+      .where(
+        (line) =>
+            line.width > 0 &&
+            line.height > 0 &&
+            (line.confidence == null || line.confidence! >= 0.75) &&
+            RegExp(r'^\d{1,4}$').hasMatch(_plateDigits(line.text)),
+      )
+      .toList();
+  final candidates = <String>{};
+  for (var i = 0; i < numbers.length; i++) {
+    for (var j = i + 1; j < numbers.length; j++) {
+      final a = numbers[i];
+      final b = numbers[j];
+      final vertical = a.height > a.width * 1.2 && b.height > b.width * 1.2;
+      final horizontal = a.width > a.height * 1.2 && b.width > b.height * 1.2;
+      if (!vertical && !horizontal) continue;
+      if (a.angle != null && b.angle != null) {
+        final delta = (a.angle! - b.angle!).abs() % 180;
+        if (math.min(delta, 180 - delta) > 12) continue;
+      }
+      final thickness = vertical
+          ? math.max(a.width, b.width)
+          : math.max(a.height, b.height);
+      final smaller = vertical
+          ? math.min(a.width, b.width)
+          : math.min(a.height, b.height);
+      if (thickness > smaller * 1.8) continue;
+      final across = vertical
+          ? (a.left + a.width / 2 - b.left - b.width / 2).abs()
+          : (a.top + a.height / 2 - b.top - b.height / 2).abs();
+      final along = vertical
+          ? (a.top + a.height / 2 - b.top - b.height / 2).abs()
+          : (a.left + a.width / 2 - b.left - b.width / 2).abs();
+      if (across > thickness * 0.8 ||
+          along < thickness * 1.5 ||
+          along > thickness * 16) {
+        continue;
+      }
+
+      final left = math.min(a.left, b.left);
+      final top = math.min(a.top, b.top);
+      final right = math.max(a.left + a.width, b.left + b.width);
+      final bottom = math.max(a.top + a.height, b.top + b.height);
+      final nearbyLabel = labels.any((label) {
+        final dx = math.max(
+          0,
+          math.max(left - label.left - label.width, label.left - right),
+        );
+        final dy = math.max(
+          0,
+          math.max(top - label.top - label.height, label.top - bottom),
+        );
+        return dx <= thickness * 1.5 && dy <= thickness * 1.5;
+      });
+      if (!nearbyLabel) continue;
+      final first = _plateDigits(a.text);
+      final second = _plateDigits(b.text);
+      // The vertical strip may be read in either direction.
+      final normalized = _normalizeTunisianPlate(first, second).split(' TU ');
+      if (_isValidTunisianPlate(normalized[0], normalized[1], vin)) {
+        candidates.add('${normalized[0]} TU ${normalized[1]}');
+      }
+    }
+  }
+  return candidates.length == 1 ? candidates.single : null;
+}
 
 /// Extract VIN from carte grise OCR text
 /// VIN is typically 17 characters, alphanumeric, excluding I, O, Q
@@ -435,7 +720,7 @@ String? _carteGriseExtractVin(String rawText, List<String> lines) {
   final vinMatch = vinPattern.firstMatch(rawText.toUpperCase());
   if (vinMatch != null) {
     if (kDebugMode) {
-      debugPrint('VIN found (exact match): ${vinMatch.group(0)}');
+      debugPrint('VIN found (exact match)');
     }
     return vinMatch.group(0);
   }
@@ -457,7 +742,7 @@ String? _carteGriseExtractVin(String rawText, List<String> lines) {
     // Must be exactly 17 characters when combined
     if (combined.length == 17) {
       if (kDebugMode) {
-        debugPrint('VIN found (with separator): $part1 + $part2 = $combined');
+        debugPrint('VIN found (with separator)');
       }
       return combined;
     }
@@ -488,9 +773,7 @@ String? _carteGriseExtractVin(String rawText, List<String> lines) {
           final vinMatch = vinPattern.firstMatch(sameLineValue.toUpperCase());
           if (vinMatch != null) {
             if (kDebugMode) {
-              debugPrint(
-                'VIN found (after label, same line): ${vinMatch.group(0)}',
-              );
+              debugPrint('VIN found (after label, same line)');
             }
             return vinMatch.group(0);
           }
@@ -505,9 +788,7 @@ String? _carteGriseExtractVin(String rawText, List<String> lines) {
             final combined = part1 + part2;
             if (combined.length == 17) {
               if (kDebugMode) {
-                debugPrint(
-                  'VIN found (after label, with separator): $combined',
-                );
+                debugPrint('VIN found (after label, with separator)');
               }
               return combined;
             }
@@ -522,9 +803,7 @@ String? _carteGriseExtractVin(String rawText, List<String> lines) {
           final vinMatch = vinPattern.firstMatch(nextLine.toUpperCase());
           if (vinMatch != null) {
             if (kDebugMode) {
-              debugPrint(
-                'VIN found (next line after label): ${vinMatch.group(0)}',
-              );
+              debugPrint('VIN found (next line after label)');
             }
             return vinMatch.group(0);
           }
@@ -539,7 +818,7 @@ String? _carteGriseExtractVin(String rawText, List<String> lines) {
             final combined = part1 + part2;
             if (combined.length == 17) {
               if (kDebugMode) {
-                debugPrint('VIN found (next line, with separator): $combined');
+                debugPrint('VIN found (next line, with separator)');
               }
               return combined;
             }
@@ -566,7 +845,7 @@ String? _carteGriseExtractPlateNumber(
 
   if (kDebugMode) {
     debugPrint('Plate number extraction starting...');
-    debugPrint('VIN to exclude from plate: $vin');
+    debugPrint('VIN present for plate exclusion: ${vin != null}');
   }
 
   // Try Tunisian plate patterns in single line
@@ -596,14 +875,10 @@ String? _carteGriseExtractPlateNumber(
           final normalized = _normalizeTunisianPlate(firstNum, secondNum);
           plateCandidates.add(normalized);
           if (kDebugMode) {
-            debugPrint(
-              'Plate candidate from single line pattern: $normalized (raw: ${match.group(0)})',
-            );
+            debugPrint('Plate candidate found (single line pattern)');
           }
         } else if (kDebugMode) {
-          debugPrint(
-            'Rejected plate candidate: $firstNum TU $secondNum (validation failed)',
-          );
+          debugPrint('Rejected plate candidate (validation failed)');
         }
       }
     }
@@ -654,13 +929,11 @@ String? _carteGriseExtractPlateNumber(
           final normalized = _normalizeTunisianPlate(firstNum, secondNum);
           plateCandidates.add(normalized);
           if (kDebugMode) {
-            debugPrint(
-              'Plate candidate from multi-line: $normalized (line1: $line1, line2: $line2)',
-            );
+            debugPrint('Plate candidate found (multi-line pattern)');
           }
         } else if (kDebugMode) {
           debugPrint(
-            'Rejected plate candidate: $firstNum TU $secondNum (validation failed)',
+            'Rejected plate candidate (multi-line, validation failed)',
           );
         }
         break;
@@ -705,9 +978,7 @@ String? _carteGriseExtractPlateNumber(
                   );
                   plateCandidates.add(normalized);
                   if (kDebugMode) {
-                    debugPrint(
-                      'Plate candidate from same line after "$label": $normalized',
-                    );
+                    debugPrint('Plate candidate found (same line after label)');
                   }
                 }
               }
@@ -737,9 +1008,7 @@ String? _carteGriseExtractPlateNumber(
                   );
                   plateCandidates.add(normalized);
                   if (kDebugMode) {
-                    debugPrint(
-                      'Plate candidate from next line after "$label": $normalized',
-                    );
+                    debugPrint('Plate candidate found (next line after label)');
                   }
                 }
               }
@@ -751,13 +1020,13 @@ String? _carteGriseExtractPlateNumber(
   }
 
   if (kDebugMode) {
-    debugPrint('All plate candidates: $plateCandidates');
+    debugPrint('Plate candidates found: ${plateCandidates.length}');
   }
 
   // Return first candidate if found
   if (plateCandidates.isNotEmpty) {
     if (kDebugMode) {
-      debugPrint('Selected plate: ${plateCandidates.first}');
+      debugPrint('Plate candidate selected');
     }
     return plateCandidates.first;
   }
@@ -773,7 +1042,7 @@ bool _isValidTunisianPlate(String firstNum, String secondNum, String? vin) {
   // First number: 1-4 digits
   if (firstNum.isEmpty || firstNum.length > 4) {
     if (kDebugMode) {
-      debugPrint('Rejected plate: first number length invalid ($firstNum)');
+      debugPrint('Rejected plate: first number length invalid');
     }
     return false;
   }
@@ -781,7 +1050,7 @@ bool _isValidTunisianPlate(String firstNum, String secondNum, String? vin) {
   // Second number: 3-4 digits
   if (secondNum.length < 3 || secondNum.length > 4) {
     if (kDebugMode) {
-      debugPrint('Rejected plate: second number length invalid ($secondNum)');
+      debugPrint('Rejected plate: second number length invalid');
     }
     return false;
   }
@@ -792,7 +1061,7 @@ bool _isValidTunisianPlate(String firstNum, String secondNum, String? vin) {
     final vinUpper = vin.toUpperCase();
     if (vinUpper.contains(combined) || combined.contains(vinUpper)) {
       if (kDebugMode) {
-        debugPrint('Rejected plate: VIN fragment ($firstNum TU $secondNum)');
+        debugPrint('Rejected plate: VIN fragment');
       }
       return false;
     }
@@ -801,7 +1070,7 @@ bool _isValidTunisianPlate(String firstNum, String secondNum, String? vin) {
   // Exclude if it looks like a CIN (8 digits total)
   if (combined.length == 8) {
     if (kDebugMode) {
-      debugPrint('Rejected plate: looks like CIN ($firstNum TU $secondNum)');
+      debugPrint('Rejected plate: looks like CIN');
     }
     return false;
   }
@@ -810,7 +1079,7 @@ bool _isValidTunisianPlate(String firstNum, String secondNum, String? vin) {
   final firstNumInt = int.tryParse(firstNum);
   if (firstNumInt != null && firstNumInt > 9999) {
     if (kDebugMode) {
-      debugPrint('Rejected plate: first number too large ($firstNum)');
+      debugPrint('Rejected plate: first number too large');
     }
     return false;
   }
@@ -818,7 +1087,7 @@ bool _isValidTunisianPlate(String firstNum, String secondNum, String? vin) {
   // Exclude common date/year patterns
   if (firstNumInt != null && (firstNumInt >= 1900 && firstNumInt <= 2099)) {
     if (kDebugMode) {
-      debugPrint('Rejected plate: looks like year ($firstNum)');
+      debugPrint('Rejected plate: looks like year');
     }
     return false;
   }
@@ -900,7 +1169,7 @@ String? _carteGriseExtractBrand(List<String> lines, String? vin) {
   final brandCandidates = <String>[];
 
   if (kDebugMode) {
-    debugPrint('Brand extraction - VIN to exclude: $vin');
+    debugPrint('Brand extraction - VIN present: ${vin != null}');
   }
 
   // FIRST: Search for known brands anywhere in the OCR text
@@ -911,7 +1180,7 @@ String? _carteGriseExtractBrand(List<String> lines, String? vin) {
     // Skip if it's a label or noise
     if (_isCarteGriseLabel(normalized)) {
       if (kDebugMode) {
-        debugPrint('Skipping line (label/noise): $cleaned');
+        debugPrint('Skipping line (label/noise)');
       }
       continue;
     }
@@ -920,13 +1189,12 @@ String? _carteGriseExtractBrand(List<String> lines, String? vin) {
     for (final knownBrand in knownBrands) {
       final normalizedBrand = _normalizeForSearch(knownBrand);
       if (normalized == normalizedBrand ||
-          normalized.contains(normalizedBrand) ||
-          normalizedBrand.contains(normalized)) {
+          normalized.contains(normalizedBrand)) {
         // Additional validation
         if (_isValidBrandCandidate(cleaned, vin, knownBrands)) {
           brandCandidates.add(cleaned);
           if (kDebugMode) {
-            debugPrint('Brand candidate (known brand found): $cleaned');
+            debugPrint('Brand candidate (known brand match)');
           }
           break;
         }
@@ -937,8 +1205,8 @@ String? _carteGriseExtractBrand(List<String> lines, String? vin) {
   // If we found known brands, prefer them
   if (brandCandidates.isNotEmpty) {
     if (kDebugMode) {
-      debugPrint('All brand candidates: $brandCandidates');
-      debugPrint('Selected brand (known): ${brandCandidates.first}');
+      debugPrint('Brand candidates found: ${brandCandidates.length}');
+      debugPrint('Known brand candidate selected');
     }
     return brandCandidates.first;
   }
@@ -949,16 +1217,15 @@ String? _carteGriseExtractBrand(List<String> lines, String? vin) {
     final normalizedLine = _normalizeForSearch(line);
 
     for (final label in brandLabels.map(_normalizeForSearch)) {
-      if (_containsLabel(normalizedLine, label)) {
+      if (_containsLabel(normalizedLine, label) &&
+          !normalizedLine.contains('TYPE')) {
         // Check same line
         final sameLineValue = _valueAfterLabel(line, normalizedLine, label);
         if (sameLineValue != null &&
             _isValidBrandCandidate(sameLineValue, vin, knownBrands)) {
           brandCandidates.add(sameLineValue.trim().toUpperCase());
           if (kDebugMode) {
-            debugPrint(
-              'Brand candidate from same line after "$label": ${sameLineValue.trim().toUpperCase()}',
-            );
+            debugPrint('Brand candidate found (same line after label)');
           }
         }
 
@@ -970,7 +1237,7 @@ String? _carteGriseExtractBrand(List<String> lines, String? vin) {
           // Skip if it's a label or noise
           if (_isCarteGriseLabel(normalizedNext)) {
             if (kDebugMode) {
-              debugPrint('Rejected brand candidate (label/noise): $nextLine');
+              debugPrint('Rejected brand candidate (label/noise)');
             }
             continue;
           }
@@ -978,9 +1245,7 @@ String? _carteGriseExtractBrand(List<String> lines, String? vin) {
           if (_isValidBrandCandidate(nextLine, vin, knownBrands)) {
             brandCandidates.add(nextLine.toUpperCase());
             if (kDebugMode) {
-              debugPrint(
-                'Brand candidate from next line after "$label": ${nextLine.toUpperCase()}',
-              );
+              debugPrint('Brand candidate found (next line after label)');
             }
           }
         }
@@ -989,13 +1254,13 @@ String? _carteGriseExtractBrand(List<String> lines, String? vin) {
   }
 
   if (kDebugMode) {
-    debugPrint('All brand candidates: $brandCandidates');
+    debugPrint('Brand candidates found: ${brandCandidates.length}');
   }
 
   // Return first valid candidate
   if (brandCandidates.isNotEmpty) {
     if (kDebugMode) {
-      debugPrint('Selected brand: ${brandCandidates.first}');
+      debugPrint('Brand candidate selected');
     }
     return brandCandidates.first;
   }
@@ -1006,157 +1271,28 @@ String? _carteGriseExtractBrand(List<String> lines, String? vin) {
   return null;
 }
 
-/// Extract model from carte grise OCR text
-String? _carteGriseExtractModel(List<String> lines, String? vin) {
-  final modelLabels = [
-    'TYPE COMMERCIAL',
-    'TYPE',
-    'MODELE',
-    'MODEL',
-    'النوع التجاري',
-    'النوع',
-  ];
-
-  // Known brands to exclude from model
-  final knownBrands = {
-    'MERCEDES',
-    'MERCEDES-BENZ',
-    'MERCEDES BENZ',
-    'PEUGEOT',
-    'RENAULT',
-    'TOYOTA',
-    'CITROEN',
-    'CITROËN',
-    'VOLKSWAGEN',
-    'BMW',
-    'AUDI',
-    'FIAT',
-    'HYUNDAI',
-    'KIA',
-    'NISSAN',
-    'FORD',
-    'OPEL',
-    'SEAT',
-    'SKODA',
-    'MAZDA',
-    'HONDA',
-    'MITSUBISHI',
-    'SUZUKI',
-    'DACIA',
-    'CHEVROLET',
-    'VOLVO',
-    'IVECO',
-  };
-
-  final modelCandidates = <String>[];
-
-  if (kDebugMode) {
-    debugPrint('Model extraction - VIN to exclude: $vin');
-  }
-
-  for (var i = 0; i < lines.length; i++) {
-    final line = lines[i];
-    final normalizedLine = _normalizeForSearch(line);
-
-    for (final label in modelLabels.map(_normalizeForSearch)) {
-      if (_containsLabel(normalizedLine, label)) {
-        // Check same line
-        final sameLineValue = _valueAfterLabel(line, normalizedLine, label);
-        if (sameLineValue != null &&
-            _isValidModelCandidate(sameLineValue, vin, knownBrands)) {
-          modelCandidates.add(sameLineValue.trim());
-          if (kDebugMode) {
-            debugPrint(
-              'Model candidate from same line after "$label": ${sameLineValue.trim()}',
-            );
-          }
-        }
-
-        // Check next lines with strict validation
-        for (var j = i + 1; j < lines.length && j <= i + 2; j++) {
-          final nextLine = lines[j].trim();
-          final normalizedNext = _normalizeForSearch(nextLine);
-
-          // Skip if it's a label or noise
-          if (_isCarteGriseLabel(normalizedNext)) {
-            if (kDebugMode) {
-              debugPrint('Rejected model candidate (label/noise): $nextLine');
-            }
-            continue;
-          }
-
-          if (_isValidModelCandidate(nextLine, vin, knownBrands)) {
-            modelCandidates.add(nextLine);
-            if (kDebugMode) {
-              debugPrint(
-                'Model candidate from next line after "$label": $nextLine',
-              );
-            }
-          }
-        }
-      }
-    }
-  }
-
-  if (kDebugMode) {
-    debugPrint('All model candidates: $modelCandidates');
-  }
-
-  // Return first valid candidate, or null if none found
-  if (modelCandidates.isNotEmpty) {
-    if (kDebugMode) {
-      debugPrint('Selected model: ${modelCandidates.first}');
-    }
-    return modelCandidates.first;
-  }
-
-  if (kDebugMode) {
-    debugPrint('No valid model found (leaving empty)');
-  }
-  return null;
-}
-
-/// Extract owner name from carte grise OCR text
+/// Titulaire must be on its label line or the immediately following row.
 String? _carteGriseExtractOwnerName(List<String> lines) {
-  final ownerLabels = [
-    'NOM ET PRENOM',
-    'NOM PRENOM',
-    'PROPRIETAIRE',
-    'OWNER',
-    'الاسم واللقب',
-  ];
-
+  final ownerLabel = RegExp(
+    r'^(?:NOM (?:ET )?PRENOM|TITULAIRE|PROPRIETAIRE|OWNER|الاسم واللقب)(?=$|[^A-Z0-9])',
+  );
+  final nameCharacters = RegExp(
+    r"^[\p{L}\p{M}][\p{L}\p{M} ’'\-]*$",
+    unicode: true,
+  );
   for (var i = 0; i < lines.length; i++) {
     final line = lines[i];
-    final normalizedLine = _normalizeForSearch(line);
-
-    for (final label in ownerLabels.map(_normalizeForSearch)) {
-      if (_containsLabel(normalizedLine, label)) {
-        // Check same line
-        final sameLineValue = _valueAfterLabel(line, normalizedLine, label);
-        if (sameLineValue != null && _isLikelyName(sameLineValue)) {
-          final normalized = _normalizeForSearch(sameLineValue);
-          // Reject DPMC and other labels
-          if (!_isCarteGriseLabel(normalized)) {
-            return sameLineValue.trim();
-          }
-        }
-
-        // Check next lines
-        for (var j = i + 1; j < lines.length && j <= i + 2; j++) {
-          final nextLine = lines[j].trim();
-          if (_isLikelyName(nextLine)) {
-            final normalized = _normalizeForSearch(nextLine);
-            // Reject DPMC and other labels
-            if (!_isCarteGriseLabel(normalized)) {
-              return nextLine;
-            }
-          }
-        }
-      }
+    final normalized = _normalizeForSearch(line);
+    final label = ownerLabel.firstMatch(normalized);
+    if (label == null) continue;
+    final inline = _valueAfterLabel(line, normalized, label.group(0)!);
+    final value = inline ?? (i + 1 < lines.length ? lines[i + 1] : '');
+    if (nameCharacters.hasMatch(value) &&
+        _isLikelyName(value) &&
+        !_isCarteGriseLabel(_normalizeForSearch(value))) {
+      return value;
     }
   }
-
   return null;
 }
 
@@ -1267,6 +1403,10 @@ String? _carteGriseExtractRegistrationDate(List<String> lines) {
   return null;
 }
 
+final _carteGriseAdministrativeLabel = RegExp(
+  r"^(?:(?:N(?:O|UMERO)?[°.]?\s+)?(?:C[. ]?I[. ]?N|C[. ]?N|M[. ]?F|MATRICULE FISCAL|CARTE D['’ ]?IDENTITE)|TITULAIRE|NOM (?:ET )?PRENOM|PROPRIETAIRE|DATE|IMMATRICULATION|VIN|CHASSIS|SERIE|PUISSANCE|CYLINDREE|ENERGIE|CARBURANT|POIDS)(?:$|[^A-Z0-9])",
+);
+
 /// Check if a value is a carte grise label or noise
 bool _isCarteGriseLabel(String normalizedValue) {
   final labels = {
@@ -1307,8 +1447,10 @@ bool _isCarteGriseLabel(String normalizedValue) {
     'MODEL',
   };
 
-  // Check exact match
-  if (labels.contains(normalizedValue)) {
+  if (_manufacturerTypeLabel.hasMatch(normalizedValue) ||
+      _commercialModelLabel.hasMatch(normalizedValue) ||
+      _carteGriseAdministrativeLabel.hasMatch(normalizedValue) ||
+      labels.contains(normalizedValue)) {
     return true;
   }
 
@@ -1368,7 +1510,7 @@ bool _isValidBrandCandidate(
     final vinUpper = vin.toUpperCase();
     if (vinUpper.contains(cleanedUpper) || cleanedUpper.contains(vinUpper)) {
       if (kDebugMode) {
-        debugPrint('Rejected brand candidate (VIN fragment): $cleaned');
+        debugPrint('Rejected brand candidate (VIN fragment)');
       }
       return false;
     }
@@ -1377,7 +1519,7 @@ bool _isValidBrandCandidate(
   // Exclude carte grise labels
   if (_isCarteGriseLabel(normalized)) {
     if (kDebugMode) {
-      debugPrint('Rejected brand candidate (label): $cleaned');
+      debugPrint('Rejected brand candidate (label)');
     }
     return false;
   }
@@ -1385,7 +1527,7 @@ bool _isValidBrandCandidate(
   // Exclude if it's a document keyword
   if (_isDocumentKeyword(normalized)) {
     if (kDebugMode) {
-      debugPrint('Rejected brand candidate (document keyword): $cleaned');
+      debugPrint('Rejected brand candidate (document keyword)');
     }
     return false;
   }
@@ -1393,7 +1535,7 @@ bool _isValidBrandCandidate(
   // Avoid long numbers
   if (RegExp(r'[0-9]{5,}').hasMatch(cleaned)) {
     if (kDebugMode) {
-      debugPrint('Rejected brand candidate (long numbers): $cleaned');
+      debugPrint('Rejected brand candidate (long numbers)');
     }
     return false;
   }
@@ -1425,7 +1567,7 @@ bool _isValidModelCandidate(
     final vinUpper = vin.toUpperCase();
     if (vinUpper.contains(cleanedUpper) || cleanedUpper.contains(vinUpper)) {
       if (kDebugMode) {
-        debugPrint('Rejected model candidate (VIN fragment): $cleaned');
+        debugPrint('Rejected model candidate (VIN fragment)');
       }
       return false;
     }
@@ -1434,7 +1576,7 @@ bool _isValidModelCandidate(
   // Exclude if it's exactly the VIN
   if (vin != null && cleaned.toUpperCase() == vin.toUpperCase()) {
     if (kDebugMode) {
-      debugPrint('Rejected model candidate (exact VIN): $cleaned');
+      debugPrint('Rejected model candidate (exact VIN)');
     }
     return false;
   }
@@ -1446,7 +1588,7 @@ bool _isValidModelCandidate(
         normalized.contains(normalizedBrand) ||
         normalizedBrand.contains(normalized)) {
       if (kDebugMode) {
-        debugPrint('Rejected model candidate (known brand): $cleaned');
+        debugPrint('Rejected model candidate (known brand)');
       }
       return false;
     }
@@ -1455,7 +1597,7 @@ bool _isValidModelCandidate(
   // Exclude carte grise labels
   if (_isCarteGriseLabel(normalized)) {
     if (kDebugMode) {
-      debugPrint('Rejected model candidate (label): $cleaned');
+      debugPrint('Rejected model candidate (label)');
     }
     return false;
   }
@@ -1463,7 +1605,7 @@ bool _isValidModelCandidate(
   // Exclude if it's a document keyword
   if (_isDocumentKeyword(normalized)) {
     if (kDebugMode) {
-      debugPrint('Rejected model candidate (document keyword): $cleaned');
+      debugPrint('Rejected model candidate (document keyword)');
     }
     return false;
   }
@@ -1475,523 +1617,8 @@ bool _isValidModelCandidate(
 // Insurance Document Parsing Helper Functions
 // ============================================================================
 
-/// Extract insurance number from insurance document OCR text
-String? _insuranceExtractInsuranceNumber(String rawText, List<String> lines) {
-  if (kDebugMode) {
-    debugPrint('Insurance number extraction starting...');
-  }
-
-  final insuranceCandidates = <String>[];
-
-  // Pattern 1: letters + long digits (e.g., AUT000002950279)
-  final insurancePattern = RegExp(r'\b[A-Z]{2,5}\d{10,15}\b');
-
-  // Pattern 2: spaced/dashed numeric fragments (e.g., "02- 2 950 279")
-  // Must be long enough to not confuse with dates or short numbers
-  final spacedNumericPattern = RegExp(
-    r'\b(\d{2,3}[\s\-]+\d[\s\-]+\d{3}[\s\-]+\d{3})\b',
-  );
-
-  // Try to find letter+digit pattern in raw text
-  for (final match in insurancePattern.allMatches(rawText.toUpperCase())) {
-    final candidate = match.group(0);
-    if (candidate != null && !_isInsuranceLabel(candidate)) {
-      insuranceCandidates.add(candidate);
-      if (kDebugMode) {
-        debugPrint('Insurance number candidate (letter+digit): $candidate');
-      }
-    }
-  }
-
-  // Try to find spaced/dashed numeric fragments
-  for (final match in spacedNumericPattern.allMatches(rawText)) {
-    final candidate = match.group(0);
-    if (candidate != null) {
-      // Normalize: remove spaces and dashes
-      final normalized = candidate.replaceAll(RegExp(r'[\s\-]+'), '');
-
-      // Validate: should not be a date, contract number, or VIN
-      if (_isValidInsuranceNumber(normalized, rawText)) {
-        insuranceCandidates.add(normalized);
-        if (kDebugMode) {
-          debugPrint(
-            'Insurance number candidate (spaced numeric): $normalized (raw: $candidate)',
-          );
-        }
-      }
-    }
-  }
-
-  // Try to find near labels
-  final insuranceLabels = [
-    'ATTESTATION D ASSURANCE',
-    'ATTESTATION ASSURANCE',
-    'N°',
-    'NUMERO',
-    'شهادة تأمين',
-  ];
-
-  for (var i = 0; i < lines.length; i++) {
-    final line = lines[i];
-    final normalizedLine = _normalizeForSearch(line);
-
-    for (final label in insuranceLabels.map(_normalizeForSearch)) {
-      if (_containsLabel(normalizedLine, label)) {
-        // Check same line
-        final sameLineValue = _valueAfterLabel(line, normalizedLine, label);
-        if (sameLineValue != null) {
-          // Try letter+digit pattern
-          final match = insurancePattern.firstMatch(
-            sameLineValue.toUpperCase(),
-          );
-          if (match != null) {
-            final candidate = match.group(0)!;
-            if (!_isInsuranceLabel(candidate)) {
-              insuranceCandidates.add(candidate);
-              if (kDebugMode) {
-                debugPrint(
-                  'Insurance number candidate from same line after "$label": $candidate',
-                );
-              }
-            }
-          }
-
-          // Try spaced numeric pattern
-          final spacedMatch = spacedNumericPattern.firstMatch(sameLineValue);
-          if (spacedMatch != null) {
-            final candidate = spacedMatch.group(0)!;
-            final normalized = candidate.replaceAll(RegExp(r'[\s\-]+'), '');
-            if (_isValidInsuranceNumber(normalized, rawText)) {
-              insuranceCandidates.add(normalized);
-              if (kDebugMode) {
-                debugPrint(
-                  'Insurance number candidate (spaced) from same line after "$label": $normalized',
-                );
-              }
-            }
-          }
-        }
-
-        // Check next lines
-        for (var j = i + 1; j < lines.length && j <= i + 3; j++) {
-          final nextLine = lines[j].trim();
-
-          // Try letter+digit pattern
-          final match = insurancePattern.firstMatch(nextLine.toUpperCase());
-          if (match != null) {
-            final candidate = match.group(0)!;
-            if (!_isInsuranceLabel(candidate)) {
-              insuranceCandidates.add(candidate);
-              if (kDebugMode) {
-                debugPrint(
-                  'Insurance number candidate from next line after "$label": $candidate',
-                );
-              }
-            }
-          }
-
-          // Try spaced numeric pattern
-          final spacedMatch = spacedNumericPattern.firstMatch(nextLine);
-          if (spacedMatch != null) {
-            final candidate = spacedMatch.group(0)!;
-            final normalized = candidate.replaceAll(RegExp(r'[\s\-]+'), '');
-            if (_isValidInsuranceNumber(normalized, rawText)) {
-              insuranceCandidates.add(normalized);
-              if (kDebugMode) {
-                debugPrint(
-                  'Insurance number candidate (spaced) from next line after "$label": $normalized',
-                );
-              }
-            }
-          }
-        }
-      }
-    }
-  }
-
-  if (kDebugMode) {
-    debugPrint('All insurance number candidates: $insuranceCandidates');
-  }
-
-  if (insuranceCandidates.isNotEmpty) {
-    if (kDebugMode) {
-      debugPrint('Selected insurance number: ${insuranceCandidates.first}');
-    }
-    return insuranceCandidates.first;
-  }
-
-  if (kDebugMode) {
-    debugPrint('No insurance number found');
-  }
-  return null;
-}
-
-/// Validate if a numeric string is a valid insurance number
-/// Excludes contract numbers, dates, phone numbers, VINs, and plate numbers
-bool _isValidInsuranceNumber(String normalized, String rawText) {
-  // Must be numeric only after normalization
-  if (!RegExp(r'^\d+$').hasMatch(normalized)) return false;
-
-  // Must be reasonable length (7-15 digits)
-  if (normalized.length < 7 || normalized.length > 15) return false;
-
-  // Exclude if it's a contract number (appears near "Contrat N°")
-  if (rawText.toUpperCase().contains('CONTRAT') &&
-      rawText.contains(normalized)) {
-    final contractPattern = RegExp(
-      'CONTRAT[^0-9]{0,10}$normalized',
-      caseSensitive: false,
-    );
-    if (contractPattern.hasMatch(rawText)) {
-      if (kDebugMode) {
-        debugPrint('Rejected insurance number: looks like contract number');
-      }
-      return false;
-    }
-  }
-
-  // Exclude if it looks like a date (8 digits in date format)
-  if (normalized.length == 8 && _looksLikeCompactDate(normalized)) {
-    if (kDebugMode) {
-      debugPrint('Rejected insurance number: looks like date');
-    }
-    return false;
-  }
-
-  // Exclude if it looks like a phone number (starts with common prefixes)
-  if (normalized.length >= 8 &&
-      (normalized.startsWith('70') ||
-          normalized.startsWith('71') ||
-          normalized.startsWith('72') ||
-          normalized.startsWith('73') ||
-          normalized.startsWith('74') ||
-          normalized.startsWith('75') ||
-          normalized.startsWith('76') ||
-          normalized.startsWith('77') ||
-          normalized.startsWith('78') ||
-          normalized.startsWith('79') ||
-          normalized.startsWith('2') ||
-          normalized.startsWith('9') ||
-          normalized.startsWith('5') ||
-          normalized.startsWith('216'))) {
-    if (kDebugMode) {
-      debugPrint('Rejected insurance number: looks like phone number');
-    }
-    return false;
-  }
-
-  return true;
-}
-
-/// Extract company name from insurance document OCR text
-String? _insuranceExtractCompanyName(List<String> lines) {
-  if (kDebugMode) {
-    debugPrint('Company name extraction starting...');
-  }
-
-  final companyCandidates = <String>[];
-
-  // Known Tunisian insurance companies (ordered by specificity - longer names first)
-  final knownCompanies = [
-    'BNA ASSURANCES',
-    'AMI ASSURANCES',
-    'ZITOUNA TAKAFUL',
-    'TUNIS RE',
-    'ATTIJARI ASSURANCE',
-    'MAGHREBIA',
-    'COTUNACE',
-    'ATTIJARI',
-    'ZITOUNA',
-    'ASTREE',
-    'COMAR',
-    'LLOYD',
-    'CARTE',
-    'STAR',
-    'BNA',
-    'AMI',
-    'GAT',
-  ];
-
-  // Noisy variants to reject if better match exists
-  final noisyVariants = {'BNA LIOL', 'BNA SAG', 'BNA SA'};
-
-  if (kDebugMode) {
-    debugPrint('Searching for company name in ${lines.length} lines');
-  }
-
-  // FIRST: Search for known companies anywhere in the OCR text
-  // Build a map of found companies with their match quality
-  final foundCompanies = <String, int>{};
-
-  for (final line in lines) {
-    final cleaned = line.trim().toUpperCase();
-    final normalized = _normalizeForSearch(cleaned);
-
-    // Skip if it's a label
-    if (_isInsuranceLabel(normalized)) {
-      continue;
-    }
-
-    // Check if this line is or contains a known company
-    for (final knownCompany in knownCompanies) {
-      final normalizedCompany = _normalizeForSearch(knownCompany);
-
-      // Exact match (highest priority)
-      if (normalized == normalizedCompany) {
-        foundCompanies[knownCompany] = 3;
-        companyCandidates.add(cleaned);
-        if (kDebugMode) {
-          debugPrint(
-            'Company candidate (exact match): $cleaned -> $knownCompany',
-          );
-        }
-        break;
-      }
-      // Line contains company (medium priority)
-      else if (normalized.contains(normalizedCompany)) {
-        foundCompanies[knownCompany] = foundCompanies[knownCompany] ?? 2;
-        if (!companyCandidates.contains(cleaned)) {
-          companyCandidates.add(cleaned);
-          if (kDebugMode) {
-            debugPrint(
-              'Company candidate (contains): $cleaned -> $knownCompany',
-            );
-          }
-        }
-        break;
-      }
-      // Company contains line (lower priority, for short names)
-      else if (normalizedCompany.length > 3 &&
-          normalizedCompany.contains(normalized) &&
-          normalized.length >= 3) {
-        foundCompanies[knownCompany] = foundCompanies[knownCompany] ?? 1;
-        if (!companyCandidates.contains(cleaned)) {
-          companyCandidates.add(cleaned);
-          if (kDebugMode) {
-            debugPrint(
-              'Company candidate (partial): $cleaned -> $knownCompany',
-            );
-          }
-        }
-        break;
-      }
-    }
-  }
-
-  // Select the best company match
-  // Prefer exact matches with longer company names, then by match quality
-  if (foundCompanies.isNotEmpty) {
-    // Sort by:
-    // 1. Exact match (priority 3) first
-    // 2. Then by company name length (longer = more specific)
-    // 3. Then by match quality
-    final sortedCompanies = foundCompanies.entries.toList()
-      ..sort((a, b) {
-        // First: prioritize exact matches (quality 3)
-        if (a.value == 3 && b.value != 3) return -1;
-        if (b.value == 3 && a.value != 3) return 1;
-
-        // Second: compare by company name length (longer is better)
-        final lengthCompare = b.key.length.compareTo(a.key.length);
-        if (lengthCompare != 0) return lengthCompare;
-
-        // Third: compare by match quality
-        return b.value.compareTo(a.value);
-      });
-
-    final bestCompany = sortedCompanies.first.key;
-
-    if (kDebugMode) {
-      debugPrint(
-        'Best matched company: $bestCompany (quality: ${sortedCompanies.first.value})',
-      );
-    }
-
-    // Find the actual OCR line that matched this company
-    // Prefer candidates that exactly match or contain the best company
-    String? bestCandidate;
-    int bestCandidateScore = 0;
-
-    for (final candidate in companyCandidates) {
-      final normalized = _normalizeForSearch(candidate);
-      final normalizedBest = _normalizeForSearch(bestCompany);
-
-      // Skip noisy variants if we have a better match
-      if (noisyVariants.contains(candidate.toUpperCase()) &&
-          bestCompany.length > candidate.length) {
-        continue;
-      }
-
-      // Score candidates:
-      // 3 = exact match
-      // 2 = candidate contains best company
-      // 1 = best company contains candidate
-      int score = 0;
-      if (normalized == normalizedBest) {
-        score = 3;
-      } else if (normalized.contains(normalizedBest)) {
-        score = 2;
-      } else if (normalizedBest.length > 3 &&
-          normalizedBest.contains(normalized)) {
-        score = 1;
-      }
-
-      if (score > bestCandidateScore) {
-        bestCandidateScore = score;
-        bestCandidate = candidate;
-      }
-    }
-
-    if (bestCandidate != null) {
-      if (kDebugMode) {
-        debugPrint(
-          'Selected company (known): $bestCandidate (matched: $bestCompany)',
-        );
-      }
-      return bestCandidate;
-    }
-
-    // Fallback: return the known company name itself
-    if (kDebugMode) {
-      debugPrint('Selected company (known, fallback): $bestCompany');
-    }
-    return bestCompany;
-  }
-
-  // SECOND: Try label-neighbor extraction if no known company found
-  final companyLabels = [
-    'ENTREPRISE D ASSURANCE',
-    'ENTREPRISE ASSURANCE',
-    'COMPAGNIE',
-    'ASSUREUR',
-    'مؤسسة التأمين',
-  ];
-
-  for (var i = 0; i < lines.length; i++) {
-    final line = lines[i];
-    final normalizedLine = _normalizeForSearch(line);
-
-    for (final label in companyLabels.map(_normalizeForSearch)) {
-      if (_containsLabel(normalizedLine, label)) {
-        // Check same line
-        final sameLineValue = _valueAfterLabel(line, normalizedLine, label);
-        if (sameLineValue != null &&
-            !_isInsuranceLabel(_normalizeForSearch(sameLineValue))) {
-          companyCandidates.add(sameLineValue.trim().toUpperCase());
-          if (kDebugMode) {
-            debugPrint(
-              'Company candidate from same line after "$label": ${sameLineValue.trim().toUpperCase()}',
-            );
-          }
-        }
-
-        // Check next lines
-        for (var j = i + 1; j < lines.length && j <= i + 2; j++) {
-          final nextLine = lines[j].trim();
-          final normalizedNext = _normalizeForSearch(nextLine);
-
-          if (_isInsuranceLabel(normalizedNext)) {
-            continue;
-          }
-
-          if (nextLine.length >= 3 && nextLine.length <= 50) {
-            companyCandidates.add(nextLine.toUpperCase());
-            if (kDebugMode) {
-              debugPrint(
-                'Company candidate from next line after "$label": ${nextLine.toUpperCase()}',
-              );
-            }
-          }
-        }
-      }
-    }
-  }
-
-  if (kDebugMode) {
-    debugPrint('All company candidates: $companyCandidates');
-  }
-
-  if (companyCandidates.isNotEmpty) {
-    if (kDebugMode) {
-      debugPrint('Selected company: ${companyCandidates.first}');
-    }
-    return companyCandidates.first;
-  }
-
-  if (kDebugMode) {
-    debugPrint('No company name found');
-  }
-  return null;
-}
-
-/// Extract policy holder name from insurance document OCR text
-String? _insuranceExtractPolicyHolderName(List<String> lines) {
-  if (kDebugMode) {
-    debugPrint('Policy holder name extraction starting...');
-  }
-
-  final policyHolderLabels = [
-    'NOM ET PRENOM',
-    'NOM PRENOM',
-    'RAISON SOCIALE',
-    'ASSURE',
-    'PARTICIPANT',
-    'SOCIETAIRE',
-    'المؤمن له',
-    'المشترك',
-  ];
-
-  for (var i = 0; i < lines.length; i++) {
-    final line = lines[i];
-    final normalizedLine = _normalizeForSearch(line);
-
-    for (final label in policyHolderLabels.map(_normalizeForSearch)) {
-      if (_containsLabel(normalizedLine, label)) {
-        // Check same line
-        final sameLineValue = _valueAfterLabel(line, normalizedLine, label);
-        if (sameLineValue != null && _isLikelyName(sameLineValue)) {
-          final normalized = _normalizeForSearch(sameLineValue);
-          if (!_isInsuranceLabel(normalized)) {
-            if (kDebugMode) {
-              debugPrint(
-                'Policy holder candidate from same line: ${sameLineValue.trim()}',
-              );
-            }
-            return sameLineValue.trim().toUpperCase();
-          }
-        }
-
-        // Check next lines
-        for (var j = i + 1; j < lines.length && j <= i + 2; j++) {
-          final nextLine = lines[j].trim();
-          if (_isLikelyName(nextLine)) {
-            final normalized = _normalizeForSearch(nextLine);
-            if (!_isInsuranceLabel(normalized)) {
-              if (kDebugMode) {
-                debugPrint(
-                  'Policy holder candidate from next line: ${nextLine.toUpperCase()}',
-                );
-              }
-              return nextLine.toUpperCase();
-            }
-          }
-        }
-      }
-    }
-  }
-
-  if (kDebugMode) {
-    debugPrint('No policy holder name found');
-  }
-  return null;
-}
-
 /// Extract policy type/usage from insurance document OCR text
 String? _insuranceExtractPolicyType(List<String> lines) {
-  if (kDebugMode) {
-    debugPrint('Policy type extraction starting...');
-  }
-
   final policyTypeCandidates = <String>[];
 
   // Known policy/usage types (ordered by specificity - longer first)
@@ -2017,10 +1644,6 @@ String? _insuranceExtractPolicyType(List<String> lines) {
     'SIG',
   };
 
-  if (kDebugMode) {
-    debugPrint('Searching for policy type in ${lines.length} lines');
-  }
-
   // FIRST: Search for known policy types anywhere in the OCR text
   for (final line in lines) {
     final cleaned = line.trim().toUpperCase();
@@ -2038,17 +1661,11 @@ String? _insuranceExtractPolicyType(List<String> lines) {
       // Exact match
       if (normalized == normalizedType) {
         policyTypeCandidates.add(cleaned);
-        if (kDebugMode) {
-          debugPrint('Policy type candidate (exact): $cleaned');
-        }
         break;
       }
       // Line contains policy type
       else if (normalized.contains(normalizedType)) {
         policyTypeCandidates.add(cleaned);
-        if (kDebugMode) {
-          debugPrint('Policy type candidate (contains): $cleaned');
-        }
         break;
       }
       // Policy type contains line (for shorter types)
@@ -2056,9 +1673,6 @@ String? _insuranceExtractPolicyType(List<String> lines) {
           normalizedType.contains(normalized) &&
           normalized.length >= 5) {
         policyTypeCandidates.add(cleaned);
-        if (kDebugMode) {
-          debugPrint('Policy type candidate (partial): $cleaned');
-        }
         break;
       }
     }
@@ -2069,9 +1683,6 @@ String? _insuranceExtractPolicyType(List<String> lines) {
     // Sort by length (longer = more specific)
     policyTypeCandidates.sort((a, b) => b.length.compareTo(a.length));
 
-    if (kDebugMode) {
-      debugPrint('Selected policy type (known): ${policyTypeCandidates.first}');
-    }
     return policyTypeCandidates.first;
   }
 
@@ -2093,11 +1704,6 @@ String? _insuranceExtractPolicyType(List<String> lines) {
               _normalizeForSearch(sameLineValue.trim()),
             )) {
           policyTypeCandidates.add(sameLineValue.trim().toUpperCase());
-          if (kDebugMode) {
-            debugPrint(
-              'Policy type candidate from same line: ${sameLineValue.trim()}',
-            );
-          }
         }
 
         // Check next lines
@@ -2112,252 +1718,14 @@ String? _insuranceExtractPolicyType(List<String> lines) {
 
           if (nextLine.length >= 3 && nextLine.length <= 50) {
             policyTypeCandidates.add(nextLine.toUpperCase());
-            if (kDebugMode) {
-              debugPrint(
-                'Policy type candidate from next line: ${nextLine.toUpperCase()}',
-              );
-            }
           }
         }
       }
     }
-  }
-
-  if (kDebugMode) {
-    debugPrint('All policy type candidates: $policyTypeCandidates');
   }
 
   if (policyTypeCandidates.isNotEmpty) {
-    if (kDebugMode) {
-      debugPrint('Selected policy type: ${policyTypeCandidates.first}');
-    }
     return policyTypeCandidates.first;
-  }
-
-  if (kDebugMode) {
-    debugPrint('No policy type found');
-  }
-  return null;
-}
-
-/// Extract contract number from insurance document OCR text
-String? _insuranceExtractContractNumber(List<String> lines) {
-  final contractLabels = [
-    'CONTRAT N',
-    'CONTRAT',
-    'POLICE N',
-    'POLICE',
-    'عدد العقد',
-  ];
-
-  // Pattern: long numeric value
-  final contractPattern = RegExp(r'\b\d{10,20}\b');
-
-  for (var i = 0; i < lines.length; i++) {
-    final line = lines[i];
-    final normalizedLine = _normalizeForSearch(line);
-
-    for (final label in contractLabels.map(_normalizeForSearch)) {
-      if (_containsLabel(normalizedLine, label)) {
-        // Check same line
-        final sameLineValue = _valueAfterLabel(line, normalizedLine, label);
-        if (sameLineValue != null) {
-          final match = contractPattern.firstMatch(sameLineValue);
-          if (match != null) return match.group(0);
-        }
-
-        // Check next lines
-        for (var j = i + 1; j < lines.length && j <= i + 2; j++) {
-          final nextLine = lines[j];
-          final match = contractPattern.firstMatch(nextLine);
-          if (match != null) return match.group(0);
-        }
-      }
-    }
-  }
-
-  return null;
-}
-
-/// Extract validity dates from insurance document OCR text
-Map<String, String?> _insuranceExtractValidityDates(List<String> lines) {
-  String? validFrom;
-  String? validTo;
-
-  final validityLabels = ['VALIDITE', 'PERIODE', 'الصلوحية'];
-  final fromLabels = ['DU', 'DE', 'FROM', 'من'];
-  final toLabels = ['AU', 'A', 'TO', 'إلى'];
-
-  for (var i = 0; i < lines.length; i++) {
-    final line = lines[i];
-    final normalizedLine = _normalizeForSearch(line);
-
-    // Check for validity section
-    for (final label in validityLabels.map(_normalizeForSearch)) {
-      if (_containsLabel(normalizedLine, label)) {
-        // Look for dates in next few lines
-        for (var j = i; j < lines.length && j <= i + 5; j++) {
-          final checkLine = lines[j];
-          final dates = _extractDates(checkLine);
-
-          if (dates.length >= 2) {
-            validFrom = dates[0];
-            validTo = dates[1];
-            break;
-          } else if (dates.length == 1) {
-            validFrom ??= dates[0];
-            validTo ??= dates[0];
-          }
-        }
-        break;
-      }
-    }
-
-    // Check for "Du" / "From" labels
-    for (final label in fromLabels.map(_normalizeForSearch)) {
-      if (_containsLabel(normalizedLine, label) && validFrom == null) {
-        final sameLineValue = _valueAfterLabel(line, normalizedLine, label);
-        if (sameLineValue != null) {
-          final dates = _extractDates(sameLineValue);
-          if (dates.isNotEmpty) validFrom = dates.first;
-        }
-
-        if (validFrom == null && i + 1 < lines.length) {
-          final dates = _extractDates(lines[i + 1]);
-          if (dates.isNotEmpty) validFrom = dates.first;
-        }
-      }
-    }
-
-    // Check for "Au" / "To" labels
-    for (final label in toLabels.map(_normalizeForSearch)) {
-      if (_containsLabel(normalizedLine, label) && validTo == null) {
-        final sameLineValue = _valueAfterLabel(line, normalizedLine, label);
-        if (sameLineValue != null) {
-          final dates = _extractDates(sameLineValue);
-          if (dates.isNotEmpty) validTo = dates.first;
-        }
-
-        if (validTo == null && i + 1 < lines.length) {
-          final dates = _extractDates(lines[i + 1]);
-          if (dates.isNotEmpty) validTo = dates.first;
-        }
-      }
-    }
-  }
-
-  return {'from': validFrom, 'to': validTo};
-}
-
-/// Extract vehicle brand from insurance document OCR text
-String? _insuranceExtractVehicleBrand(List<String> lines) {
-  final brandLabels = ['MARQUE', 'الصانع'];
-
-  for (var i = 0; i < lines.length; i++) {
-    final line = lines[i];
-    final normalizedLine = _normalizeForSearch(line);
-
-    for (final label in brandLabels.map(_normalizeForSearch)) {
-      if (_containsLabel(normalizedLine, label)) {
-        final sameLineValue = _valueAfterLabel(line, normalizedLine, label);
-        if (sameLineValue != null && sameLineValue.trim().length >= 2) {
-          return sameLineValue.trim().toUpperCase();
-        }
-
-        if (i + 1 < lines.length) {
-          final nextLine = lines[i + 1].trim();
-          if (nextLine.length >= 2 && nextLine.length <= 30) {
-            return nextLine.toUpperCase();
-          }
-        }
-      }
-    }
-  }
-
-  return null;
-}
-
-/// Extract vehicle model from insurance document OCR text
-String? _insuranceExtractVehicleModel(List<String> lines) {
-  final modelLabels = ['TYPE', 'MODELE', 'النوع'];
-
-  for (var i = 0; i < lines.length; i++) {
-    final line = lines[i];
-    final normalizedLine = _normalizeForSearch(line);
-
-    for (final label in modelLabels.map(_normalizeForSearch)) {
-      if (_containsLabel(normalizedLine, label)) {
-        final sameLineValue = _valueAfterLabel(line, normalizedLine, label);
-        if (sameLineValue != null && sameLineValue.trim().isNotEmpty) {
-          return sameLineValue.trim();
-        }
-
-        if (i + 1 < lines.length) {
-          final nextLine = lines[i + 1].trim();
-          if (nextLine.isNotEmpty && nextLine.length <= 30) {
-            return nextLine;
-          }
-        }
-      }
-    }
-  }
-
-  return null;
-}
-
-/// Extract vehicle VIN from insurance document OCR text
-String? _insuranceExtractVehicleVin(List<String> lines) {
-  final vinLabels = ['N SERIE', 'NUMERO SERIE', 'CHASSIS', 'العدد الرتبي'];
-
-  // VIN pattern: 17 characters
-  final vinPattern = RegExp(r'\b[A-HJ-NPR-Z0-9]{17}\b');
-
-  for (var i = 0; i < lines.length; i++) {
-    final line = lines[i];
-    final normalizedLine = _normalizeForSearch(line);
-
-    for (final label in vinLabels.map(_normalizeForSearch)) {
-      if (_containsLabel(normalizedLine, label)) {
-        final sameLineValue = _valueAfterLabel(line, normalizedLine, label);
-        if (sameLineValue != null) {
-          final match = vinPattern.firstMatch(sameLineValue.toUpperCase());
-          if (match != null) return match.group(0);
-        }
-
-        if (i + 1 < lines.length) {
-          final match = vinPattern.firstMatch(lines[i + 1].toUpperCase());
-          if (match != null) return match.group(0);
-        }
-      }
-    }
-  }
-
-  return null;
-}
-
-/// Extract vehicle plate from insurance document OCR text
-String? _insuranceExtractVehiclePlate(List<String> lines) {
-  final plateLabels = ['IMMATRICULATION', 'N IMMATRICULATION'];
-
-  for (var i = 0; i < lines.length; i++) {
-    final line = lines[i];
-    final normalizedLine = _normalizeForSearch(line);
-
-    for (final label in plateLabels.map(_normalizeForSearch)) {
-      if (_containsLabel(normalizedLine, label)) {
-        final sameLineValue = _valueAfterLabel(line, normalizedLine, label);
-        if (sameLineValue != null && sameLineValue.trim().length >= 5) {
-          return sameLineValue.trim();
-        }
-
-        if (i + 1 < lines.length) {
-          final nextLine = lines[i + 1].trim();
-          if (nextLine.length >= 5 && nextLine.length <= 15) {
-            return nextLine;
-          }
-        }
-      }
-    }
   }
 
   return null;
@@ -2410,235 +1778,11 @@ bool _isInsuranceLabel(String normalizedValue) {
   return labels.contains(normalizedValue);
 }
 
-// ============================================================================
-// Driver License Parsing Helper Functions (Existing - Do Not Modify)
-// ============================================================================
+// Shared OCR text helpers.
 
 final RegExp _datePattern = RegExp(
   r'\b(?:\d{1,2}\s*[./-]\s*\d{1,2}\s*[./-]\s*\d{2,4}|\d{4}\s*[./-]\s*\d{1,2}\s*[./-]\s*\d{1,2})\b',
 );
-final RegExp _looseDatePattern = RegExp(
-  r'(?:\d{1,2}\s*[./-]\s*\d{1,2}\s*[./-]\s*\d{2,4}|\d{4}\s*[./-]\s*\d{1,2}\s*[./-]\s*\d{1,2})',
-);
-final RegExp _tunisianLicensePattern = RegExp(
-  r'(?:^|[^A-Z0-9])([0-9OZ]{2})\s*([/\-:|]|\s+)\s*([0-9O]{5,6})(?=$|[^A-Z0-9])',
-  caseSensitive: false,
-);
-final RegExp _mergedTunisianLicensePattern = RegExp(
-  r'(?:^|[^A-Z0-9])([0-9OZ]{3})\s+([0-9O]{5,6})(?=$|[^A-Z0-9])',
-  caseSensitive: false,
-);
-
-enum _TunisianLicenseLayout { oldFormat, newFormat }
-
-const List<String> _supportedNumberedMarkers = [
-  '1',
-  '2',
-  '3',
-  '4a',
-  '4b',
-  '4c',
-  '4d',
-  '4',
-  '5',
-  '6',
-  '7',
-  '8',
-  '9',
-];
-
-_TunisianLicenseLayout _detectTunisianLicenseLayout(
-  Map<String, String> fields,
-  String rawText,
-) {
-  final hasNewFormatMarker =
-      const {'4a', '4b', '4c', '4d'}.any(fields.containsKey) ||
-      _numberedFieldMarkers(
-        _normalizeOcrText(rawText),
-      ).any((marker) => const {'4a', '4b', '4c', '4d'}.contains(marker.marker));
-
-  return hasNewFormatMarker
-      ? _TunisianLicenseLayout.newFormat
-      : _TunisianLicenseLayout.oldFormat;
-}
-
-String? _normalizeMarker(String? value) {
-  if (value == null) return null;
-
-  final marker = value.toLowerCase().replaceAll(RegExp(r'[\s.\-:]+'), '');
-  return _supportedNumberedMarkers.contains(marker) ? marker : null;
-}
-
-class _NumberedFieldMarker {
-  const _NumberedFieldMarker({
-    required this.marker,
-    required this.markerStart,
-    required this.valueStart,
-  });
-
-  final String marker;
-  final int markerStart;
-  final int valueStart;
-}
-
-class _NameFallback {
-  const _NameFallback({this.firstName, this.lastName});
-
-  final String? firstName;
-  final String? lastName;
-}
-
-class _TunisianLicenseCandidate {
-  const _TunisianLicenseCandidate({
-    required this.raw,
-    required this.normalized,
-  });
-
-  final String raw;
-  final String normalized;
-}
-
-T? _firstOrNull<T>(List<T> values) => values.isEmpty ? null : values.first;
-
-Map<String, String> _extractNumberedFields(String rawText, List<String> lines) {
-  final fields = <String, String>{};
-
-  for (final marker in _supportedNumberedMarkers) {
-    final value = _extractNumberedField(rawText, marker);
-    if (value != null) {
-      _putNumberedField(fields, marker, value);
-    }
-  }
-
-  for (var i = 0; i < lines.length; i++) {
-    final line = _normalizeSpaces(lines[i]);
-    if (line.isEmpty) continue;
-
-    final segmentedFields = _numberedFieldsInLine(line);
-    if (segmentedFields.isNotEmpty) {
-      for (final entry in segmentedFields.entries) {
-        _putNumberedField(fields, entry.key, entry.value);
-      }
-      continue;
-    }
-
-    final markerOnly = RegExp(
-      r'^\s*(4\s*[\.\-:]?\s*[a-dA-D]|[1-9])\s*[\.\-:)]?\s*$',
-    ).firstMatch(line);
-    if (markerOnly == null || i + 1 >= lines.length) continue;
-
-    final nextLine = _normalizeSpaces(lines[i + 1]);
-    if (_startsWithNumberedField(nextLine)) continue;
-
-    final marker = _normalizeMarker(markerOnly.group(1));
-    if (marker != null) {
-      _putNumberedField(fields, marker, nextLine);
-    }
-  }
-
-  return fields;
-}
-
-String? _extractNumberedField(String text, String marker) {
-  final normalizedText = _normalizeOcrText(text);
-  final markers = _numberedFieldMarkers(normalizedText);
-
-  for (var i = 0; i < markers.length; i++) {
-    final fieldMarker = markers[i];
-    if (fieldMarker.marker != marker) continue;
-
-    final end = i + 1 < markers.length
-        ? markers[i + 1].markerStart
-        : normalizedText.length;
-    final value = normalizedText.substring(fieldMarker.valueStart, end);
-    final cleanedValue = _cleanNumberedValue(value);
-    if (cleanedValue.isEmpty) continue;
-    if (_isUsefulNumberedFieldValue(marker, cleanedValue)) {
-      return cleanedValue;
-    }
-  }
-
-  return null;
-}
-
-List<_NumberedFieldMarker> _numberedFieldMarkers(String text) {
-  final markerPattern = RegExp(
-    r'(^|[\n\s])(4\s*[\.\-:]?\s*[a-dA-D]|[1-9])(?:\s*[\.\-:)]\s*|\s+)(?=\S)',
-  );
-
-  return markerPattern.allMatches(text).map((match) {
-    final prefix = match.group(1) ?? '';
-    final marker = _normalizeMarker(match.group(2))!;
-    return _NumberedFieldMarker(
-      marker: marker,
-      markerStart: match.start + prefix.length,
-      valueStart: match.end,
-    );
-  }).toList();
-}
-
-Map<String, String> _numberedFieldsInLine(String line) {
-  final fields = <String, String>{};
-  final punctuatedMarker = RegExp(
-    r'(^|\s)(4\s*[\.\-:]?\s*[a-dA-D]|[1-9])\s*[\.\-:)]\s*',
-  );
-  final markers = punctuatedMarker.allMatches(line).toList();
-
-  if (markers.isNotEmpty) {
-    for (var i = 0; i < markers.length; i++) {
-      final marker = markers[i];
-      final fieldMarker = _normalizeMarker(marker.group(2));
-      if (fieldMarker == null) continue;
-
-      final start = marker.end;
-      final end = i + 1 < markers.length ? markers[i + 1].start : line.length;
-      final value = line.substring(start, end);
-      _putNumberedField(fields, fieldMarker, value);
-    }
-
-    return fields;
-  }
-
-  final lineStartField = RegExp(
-    r'^\s*(4\s*[\.\-:]?\s*[a-dA-D]|[1-9])(?:\s+|\s*[\.\-:)]\s*)(.+)$',
-  ).firstMatch(line);
-  final fieldMarker = _normalizeMarker(lineStartField?.group(1));
-  if (fieldMarker == null) return fields;
-
-  _putNumberedField(fields, fieldMarker, lineStartField?.group(2) ?? '');
-  return fields;
-}
-
-void _putNumberedField(
-  Map<String, String> fields,
-  String marker,
-  String value,
-) {
-  final cleanedValue = _cleanNumberedValue(value);
-  if (cleanedValue.isEmpty) return;
-
-  final existingValue = fields[marker];
-  if (existingValue == null ||
-      (!_isUsefulNumberedFieldValue(marker, existingValue) &&
-          _isUsefulNumberedFieldValue(marker, cleanedValue))) {
-    fields[marker] = cleanedValue;
-  }
-}
-
-bool _isUsefulNumberedFieldValue(String marker, String value) {
-  final cleanedValue = _cleanNumberedValue(value);
-  final minLength = marker == '8' || marker == '9' ? 1 : 2;
-  if (cleanedValue.length < minLength) return false;
-  if (_isDocumentKeyword(_normalizeForSearch(cleanedValue))) return false;
-  return marker.trim().isNotEmpty;
-}
-
-bool _startsWithNumberedField(String line) {
-  return RegExp(
-    r'^\s*(?:4\s*[\.\-:]?\s*[a-dA-D]|[1-9])(?:\s*[\.\-:)]\s*|\s+|$)',
-  ).hasMatch(line);
-}
-
 String _normalizeForSearch(String value) {
   return value
       .trim()
@@ -2669,262 +1813,6 @@ String _normalizeForSearch(String value) {
       .toUpperCase();
 }
 
-String _normalizeSpaces(String value) {
-  return value.trim().replaceAll(RegExp(r'\s+'), ' ');
-}
-
-String _normalizeOcrText(String value) {
-  return value
-      .split(RegExp(r'\r?\n'))
-      .map(_normalizeSpaces)
-      .where((line) => line.isNotEmpty)
-      .join('\n');
-}
-
-String _cleanNumberedValue(String value) {
-  return _cleanValue(
-    value.replaceFirst(
-      RegExp(r'^\s*(?:4\s*[\.\-:]?\s*[a-dA-D]|[1-9])(?:\s*[\.\-:)]\s*|\s+)'),
-      '',
-    ),
-  );
-}
-
-String? _nameFromNumberedField(String? value) {
-  if (value == null) return null;
-
-  final cleanedName = _cleanNameValue(value);
-  if (!_isLikelyName(cleanedName)) return null;
-  return cleanedName;
-}
-
-String? _nameNearLabel(List<String> lines, List<String> labels) {
-  final value = _valueNearLabel(lines, labels, (value) {
-    final cleanedName = _cleanNameValue(value);
-    return _isLikelyName(cleanedName);
-  });
-
-  return value == null ? null : _cleanNameValue(value);
-}
-
-_NameFallback _newLayoutNameFallback({
-  required List<String> lines,
-  required String? firstName,
-  required String? lastName,
-  required String? birthPlace,
-}) {
-  final candidates = _newLayoutNameCandidates(lines, birthPlace: birthPlace);
-
-  if (kDebugMode) {
-    debugPrint('Driver license name fallback candidates: $candidates');
-  }
-
-  if (candidates.length >= 2 && firstName == null && lastName == null) {
-    return _NameFallback(lastName: candidates[0], firstName: candidates[1]);
-  }
-
-  return _NameFallback(
-    firstName:
-        firstName ??
-        _candidateAfterAnchor(candidates, lastName, excluded: [birthPlace]),
-    lastName:
-        lastName ??
-        _candidateBeforeAnchor(candidates, firstName, excluded: [birthPlace]),
-  );
-}
-
-List<String> _newLayoutNameCandidates(
-  List<String> lines, {
-  required String? birthPlace,
-}) {
-  final candidates = <String>[];
-  final normalizedBirthPlace = _normalizeForSearch(birthPlace ?? '');
-  final topLines = lines.take(14).toList();
-
-  for (var i = 0; i < topLines.length; i++) {
-    final rawLine = topLines[i];
-    final cleanedLine = _cleanNameValue(rawLine);
-    final normalizedLine = _normalizeForSearch(cleanedLine);
-    final nextLineHasDate =
-        i + 1 < topLines.length && _extractDates(topLines[i + 1]).isNotEmpty;
-
-    if (normalizedBirthPlace.isNotEmpty &&
-        normalizedLine == normalizedBirthPlace) {
-      continue;
-    }
-
-    if (!_isLikelyNewLayoutNameLine(
-      rawLine: rawLine,
-      cleanedLine: cleanedLine,
-      followedByDate: nextLineHasDate,
-    )) {
-      continue;
-    }
-
-    if (candidates.any(
-      (candidate) => _sameNormalizedValue(candidate, cleanedLine),
-    )) {
-      continue;
-    }
-
-    candidates.add(cleanedLine);
-    if (candidates.length == 4) break;
-  }
-
-  return candidates;
-}
-
-bool _isLikelyNewLayoutNameLine({
-  required String rawLine,
-  required String cleanedLine,
-  required bool followedByDate,
-}) {
-  if (followedByDate) return false;
-  if (_extractDates(rawLine).isNotEmpty) return false;
-  if (_tunisianLicenseCandidates(rawLine).isNotEmpty) return false;
-  if (_nationalIdCandidatesFromText(rawLine).isNotEmpty) return false;
-  if (RegExp(r'[.:/\\]').hasMatch(cleanedLine)) return false;
-  if (!RegExp(r'[A-Za-z\u0600-\u06FF]').hasMatch(cleanedLine)) return false;
-  return _isLikelyName(cleanedLine);
-}
-
-String? _candidateBeforeAnchor(
-  List<String> candidates,
-  String? anchor, {
-  List<String?> excluded = const [],
-}) {
-  final anchorIndex = _candidateIndex(candidates, anchor);
-  if (anchorIndex <= 0) return null;
-
-  for (var i = anchorIndex - 1; i >= 0; i--) {
-    final candidate = candidates[i];
-    if (_candidateExcluded(candidate, excluded)) continue;
-    return candidate;
-  }
-
-  return null;
-}
-
-String? _candidateAfterAnchor(
-  List<String> candidates,
-  String? anchor, {
-  List<String?> excluded = const [],
-}) {
-  final anchorIndex = _candidateIndex(candidates, anchor);
-  if (anchorIndex == -1 || anchorIndex >= candidates.length - 1) return null;
-
-  for (var i = anchorIndex + 1; i < candidates.length; i++) {
-    final candidate = candidates[i];
-    if (_candidateExcluded(candidate, excluded)) continue;
-    return candidate;
-  }
-
-  return null;
-}
-
-int _candidateIndex(List<String> candidates, String? anchor) {
-  if (anchor == null || anchor.trim().isEmpty) return -1;
-  return candidates.indexWhere(
-    (candidate) => _sameNormalizedValue(candidate, anchor),
-  );
-}
-
-bool _candidateExcluded(String candidate, List<String?> excluded) {
-  return excluded
-      .where((value) => value != null && value.trim().isNotEmpty)
-      .any((value) => _sameNormalizedValue(candidate, value!));
-}
-
-bool _sameNormalizedValue(String left, String right) {
-  return _normalizeForSearch(left) == _normalizeForSearch(right);
-}
-
-String _cleanNameValue(String value) {
-  final withoutLabels = _stripLeadingLabels(value, const [
-    'NOM ET PRENOM',
-    'NOM PRENOM',
-    'FULL NAME',
-    'NAME',
-    'NOM',
-    'PRENOM',
-    'PRENOMS',
-    'SURNAME',
-    'LAST NAME',
-    'FAMILY NAME',
-    'FIRST NAME',
-    'GIVEN NAME',
-    '\u0627\u0644\u0627\u0633\u0645 \u0627\u0644\u0643\u0627\u0645\u0644',
-    '\u0627\u0644\u0644\u0642\u0628',
-    '\u0627\u0644\u0627\u0633\u0645',
-  ]);
-
-  return _cleanValue(withoutLabels.replaceAll(_datePattern, ''));
-}
-
-String? _placeFromDateField(String? value) {
-  if (value == null) return null;
-
-  final place = _cleanValue(value.replaceAll(_datePattern, ''));
-  if (place.length < 2) return null;
-  if (_isDocumentKeyword(_normalizeForSearch(place))) return null;
-  return place;
-}
-
-String? _plainTextFromNumberedField(String? value) {
-  if (value == null) return null;
-
-  final cleanedValue = _cleanNumberedValue(value);
-  if (cleanedValue.length < 2) return null;
-  if (_isDocumentKeyword(_normalizeForSearch(cleanedValue))) return null;
-  return cleanedValue;
-}
-
-String? _categoryFromNumberedField(String? value) {
-  final cleanedValue = _plainTextFromNumberedField(value);
-  if (cleanedValue == null) return null;
-
-  final compactCategory = cleanedValue
-      .replaceAll(RegExp(r'[^A-Za-z0-9/+-]+'), ' ')
-      .trim();
-  return compactCategory.isEmpty ? null : compactCategory;
-}
-
-String? _valueNearLabel(
-  List<String> lines,
-  List<String> labels,
-  bool Function(String value) isUseful,
-) {
-  for (var i = 0; i < lines.length; i++) {
-    final line = lines[i];
-    final normalizedLine = _normalizeForSearch(line);
-    String? label;
-    for (final candidateLabel in labels.map(_normalizeForSearch)) {
-      if (_containsLabel(normalizedLine, candidateLabel)) {
-        label = candidateLabel;
-        break;
-      }
-    }
-
-    if (label == null) continue;
-
-    final sameLineValue = _valueAfterLabel(line, normalizedLine, label);
-    if (sameLineValue != null && isUseful(sameLineValue)) {
-      return _cleanValue(sameLineValue);
-    }
-
-    for (
-      var nextIndex = i + 1;
-      nextIndex < lines.length && nextIndex <= i + 2;
-      nextIndex++
-    ) {
-      final nextLine = lines[nextIndex];
-      if (isUseful(nextLine)) return _cleanValue(nextLine);
-    }
-  }
-
-  return null;
-}
-
 bool _containsLabel(String normalizedLine, String label) {
   return RegExp(
     '(^|[^A-Z0-9])${RegExp.escape(label)}([^A-Z0-9]|\$)',
@@ -2949,33 +1837,6 @@ String? _valueAfterLabel(
   return value.trim().isEmpty ? null : value.trim();
 }
 
-String _stripLeadingLabels(String value, List<String> labels) {
-  var cleaned = _cleanNumberedValue(value);
-
-  for (final label in labels) {
-    final normalizedLabel = _normalizeForSearch(label);
-    final normalizedValue = _normalizeForSearch(cleaned);
-    if (!_containsLabelAtStart(normalizedValue, normalizedLabel)) continue;
-
-    final labelLength = normalizedLabel.length.clamp(0, cleaned.length).toInt();
-    cleaned = cleaned.substring(labelLength);
-    cleaned = _cleanValue(cleaned);
-  }
-
-  return cleaned;
-}
-
-bool _containsLabelAtStart(String normalizedValue, String normalizedLabel) {
-  if (!normalizedValue.startsWith(normalizedLabel)) return false;
-  if (normalizedValue.length == normalizedLabel.length) return true;
-
-  final nextCharacter = normalizedValue.substring(
-    normalizedLabel.length,
-    normalizedLabel.length + 1,
-  );
-  return !RegExp(r'[A-Z0-9]').hasMatch(nextCharacter);
-}
-
 List<String> _extractDates(String text) {
   final matches = _datePattern.allMatches(text);
   return matches
@@ -2993,311 +1854,6 @@ String? _normalizeDate(String? value) {
       .replaceAll(RegExp(r'\s+'), ' ');
 }
 
-String? _dateFromText(String? text) {
-  if (text == null) return null;
-
-  final dates = _extractDates(text);
-  return dates.isEmpty ? null : dates.first;
-}
-
-String? _dateNearLabel(List<String> lines, List<String> labels) {
-  final value = _valueNearLabel(
-    lines,
-    labels,
-    (value) => _extractDates(value).isNotEmpty,
-  );
-
-  final dates = value == null ? const <String>[] : _extractDates(value);
-  return dates.isEmpty ? null : dates.first;
-}
-
-String? _licenseNearLabel(List<String> lines) {
-  final labeledValue = _valueNearLabel(lines, const [
-    'NUMERO DE PERMIS',
-    'NUMERO PERMIS',
-    'NO DE PERMIS',
-    'N DE PERMIS',
-    'PERMIS',
-    'DRIVING LICENSE',
-    'LICENCE',
-    'LICENSE',
-    'NO',
-    'N',
-    'LICENSE NO',
-    'LICENSE NUMBER',
-    'NUMERO',
-    'NUMBER',
-    '\u0631\u062e\u0635\u0629',
-    '\u0631\u0642\u0645',
-  ], (value) => _licenseFromLabeledValue(value) != null);
-
-  return labeledValue == null ? null : _licenseFromLabeledValue(labeledValue);
-}
-
-String? _licenseFromNumberedField(String? value) {
-  if (value == null) return null;
-  final cleanedValue = _removeTrailingFieldMarkerNoise(value);
-  return _tunisianLicenseFromText(cleanedValue) ??
-      _tunisianLicenseFromLooseValue(cleanedValue) ??
-      _licenseCandidateFromValue(cleanedValue);
-}
-
-String? _licenseFromLabeledValue(String value) {
-  final cleanedValue = _stripLeadingLabels(value, const [
-    'NUMERO DE PERMIS',
-    'NUMERO PERMIS',
-    'NO DE PERMIS',
-    'N DE PERMIS',
-    'PERMIS',
-    'DRIVING LICENSE',
-    'LICENCE',
-    'LICENSE',
-    'NO',
-    'N',
-    'LICENSE NO',
-    'LICENSE NUMBER',
-    'NUMERO',
-    'NUMBER',
-  ]);
-
-  return _tunisianLicenseFromText(cleanedValue) ??
-      _tunisianLicenseFromLooseValue(cleanedValue) ??
-      _licenseCandidateFromValue(cleanedValue);
-}
-
-List<String> _tunisianLicenseCandidates(String text) {
-  return _rawTunisianLicenseCandidates(
-    text,
-  ).map((candidate) => candidate.normalized).toSet().toList();
-}
-
-List<_TunisianLicenseCandidate> _rawTunisianLicenseCandidates(
-  String text, {
-  List<String> excludedCompactValues = const [],
-}) {
-  final sanitizedText = text.replaceAll(_looseDatePattern, ' ');
-  final compactExclusions = excludedCompactValues
-      .map((value) => value.replaceAll(RegExp(r'\D'), ''))
-      .where((value) => value.length == 8)
-      .toSet();
-  final strongCandidates = <_TunisianLicenseCandidate>[];
-  final weakCandidates = <_TunisianLicenseCandidate>[];
-  final mergedPrefixCandidates = <_TunisianLicenseCandidate>[];
-
-  for (final match in _tunisianLicensePattern.allMatches(sanitizedText)) {
-    final prefix = match.group(1);
-    final separator = match.group(2);
-    final serial = match.group(3);
-    final normalized = _normalizeTunisianLicenseParts(prefix, serial);
-    if (normalized == null) continue;
-
-    final compactLicense = normalized.replaceAll('/', '');
-    if (compactExclusions.contains(compactLicense)) continue;
-    if (_looksLikeCompactDate(compactLicense)) continue;
-
-    final raw = _cleanValue(
-      (match.group(0) ?? '').replaceFirst(RegExp(r'^[^A-Z0-9]+'), ''),
-    );
-    final hasStrongSeparator = separator != null && separator.trim().isNotEmpty
-        ? RegExp(r'[/\-:|]').hasMatch(separator)
-        : false;
-    final candidate = _TunisianLicenseCandidate(
-      raw: raw,
-      normalized: normalized,
-    );
-    final targetList = hasStrongSeparator ? strongCandidates : weakCandidates;
-    if (!targetList.any((item) => item.normalized == normalized)) {
-      targetList.add(candidate);
-    }
-  }
-
-  for (final match in _mergedTunisianLicensePattern.allMatches(sanitizedText)) {
-    final prefix = match.group(1);
-    final serial = match.group(2);
-    final normalized = _normalizeMergedTunisianLicenseParts(prefix, serial);
-    if (normalized == null) continue;
-
-    final compactLicense = normalized.replaceAll('/', '');
-    if (compactExclusions.contains(compactLicense)) continue;
-    if (_looksLikeCompactDate(compactLicense)) continue;
-
-    final raw = _cleanValue(
-      (match.group(0) ?? '').replaceFirst(RegExp(r'^[^A-Z0-9]+'), ''),
-    );
-    final candidate = _TunisianLicenseCandidate(
-      raw: raw,
-      normalized: normalized,
-    );
-    final candidateAlreadyFound = [
-      ...strongCandidates,
-      ...weakCandidates,
-      ...mergedPrefixCandidates,
-    ].any((item) => item.normalized == normalized);
-    if (!candidateAlreadyFound) {
-      mergedPrefixCandidates.add(candidate);
-    }
-  }
-
-  return [...strongCandidates, ...weakCandidates, ...mergedPrefixCandidates];
-}
-
-String? _normalizeTunisianLicenseParts(String? prefix, String? serial) {
-  if (prefix == null || serial == null) return null;
-
-  final normalizedPrefix = prefix
-      .toUpperCase()
-      .replaceAll('O', '0')
-      .replaceAll('Z', '2');
-  final normalizedSerial = serial.toUpperCase().replaceAll('O', '0');
-
-  if (!RegExp(r'^\d{2}$').hasMatch(normalizedPrefix)) return null;
-  if (!RegExp(r'^\d{5,6}$').hasMatch(normalizedSerial)) return null;
-
-  return '$normalizedPrefix/${normalizedSerial.padLeft(6, '0')}';
-}
-
-String? _normalizeMergedTunisianLicenseParts(String? prefix, String? serial) {
-  if (prefix == null || prefix.length != 3) return null;
-
-  return _normalizeTunisianLicenseParts(prefix.substring(0, 2), serial);
-}
-
-String? _tunisianLicenseFromText(String text) {
-  return _firstOrNull(_tunisianLicenseCandidates(text));
-}
-
-String? _tunisianLicenseFromLooseValue(String value) {
-  return _tunisianLicenseFromText(value);
-}
-
-String? _licenseCandidateFromValue(String value) {
-  final searchableValue = _normalizeForSearch(
-    value.replaceAll(_datePattern, ' '),
-  );
-
-  final matches = RegExp(
-    r'\b[A-Z0-9]+(?:\s*[/-]\s*[A-Z0-9]+|\s+[A-Z0-9]+)*\b',
-  ).allMatches(searchableValue);
-
-  for (final match in matches) {
-    final candidate = _cleanLicenseNumber(match.group(0));
-    if (candidate == null) continue;
-    if (_isLikelyLicenseNumber(candidate)) return candidate;
-  }
-
-  return null;
-}
-
-String _removeTrailingFieldMarkerNoise(String value) {
-  return value
-      .replaceAll(_datePattern, ' ')
-      .replaceFirst(RegExp(r'\s+(?:4\s*[\.\-:]?\s*[a-dA-D]|[2-9])\s*$'), '')
-      .trim();
-}
-
-String? _cleanLicenseNumber(String? value) {
-  if (value == null) return null;
-
-  final cleaned = value
-      .trim()
-      .replaceAllMapped(RegExp(r'\s*([/-])\s*'), (match) => match.group(1)!)
-      .replaceAll(RegExp(r'\s+'), ' ')
-      .replaceAll(RegExp(r'^[^A-Z0-9]+|[^A-Z0-9]+$'), '');
-
-  return cleaned.isEmpty ? null : cleaned;
-}
-
-String? _nationalIdFromNumberedField(String? value) {
-  if (value == null) return null;
-  return _nationalIdCandidateFromValue(value);
-}
-
-String? _nationalIdNearLabel(List<String> lines) {
-  final labeledValue = _valueNearLabel(lines, const [
-    'CIN',
-    'NATIONAL ID',
-    'NATIONAL IDENTITY',
-    'ID NUMBER',
-    'IDENTITY NUMBER',
-    'CARTE IDENTITE',
-    'CARTE D IDENTITE',
-    '\u0628\u0637\u0627\u0642\u0629 \u062a\u0639\u0631\u064a\u0641',
-    '\u0631\u0642\u0645 \u0627\u0644\u0628\u0637\u0627\u0642\u0629',
-  ], (value) => _nationalIdCandidateFromValue(value) != null);
-
-  return labeledValue == null
-      ? null
-      : _nationalIdCandidateFromValue(labeledValue);
-}
-
-String? _nationalIdCandidateFromValue(String value) {
-  final cleanedValue = _stripLeadingLabels(value, const [
-    'CIN',
-    'NATIONAL ID',
-    'NATIONAL IDENTITY',
-    'ID NUMBER',
-    'IDENTITY NUMBER',
-    'CARTE IDENTITE',
-    'CARTE D IDENTITE',
-  ]);
-
-  return _firstOrNull(_nationalIdCandidatesFromText(cleanedValue));
-}
-
-List<String> _nationalIdCandidatesFromText(String text) {
-  final sanitized = _textWithoutDatesAndLicenses(text);
-  final candidates = <String>[];
-
-  final matches = RegExp(
-    r'(?:^|[^\d])(\d{8})(?=$|[^\d])',
-  ).allMatches(sanitized);
-
-  for (final match in matches) {
-    final candidate = match.group(1);
-    if (candidate == null || !_isLikelyNationalId(candidate)) continue;
-    if (!candidates.contains(candidate)) {
-      candidates.add(candidate);
-    }
-  }
-
-  return candidates;
-}
-
-String _textWithoutDatesAndLicenses(String text) {
-  return text
-      .replaceAll(_tunisianLicensePattern, ' ')
-      .replaceAll(_looseDatePattern, ' ');
-}
-
-bool _isLikelyNationalId(String candidate) {
-  if (!RegExp(r'^\d{8}$').hasMatch(candidate)) return false;
-  return !_looksLikeCompactDate(candidate);
-}
-
-bool _looksLikeCompactDate(String value) {
-  if (!RegExp(r'^\d{8}$').hasMatch(value)) return false;
-
-  final dayFirstDay = int.tryParse(value.substring(0, 2));
-  final dayFirstMonth = int.tryParse(value.substring(2, 4));
-  final dayFirstYear = int.tryParse(value.substring(4, 8));
-  if (_isValidDateParts(dayFirstDay, dayFirstMonth, dayFirstYear)) {
-    return true;
-  }
-
-  final yearFirstYear = int.tryParse(value.substring(0, 4));
-  final yearFirstMonth = int.tryParse(value.substring(4, 6));
-  final yearFirstDay = int.tryParse(value.substring(6, 8));
-  return _isValidDateParts(yearFirstDay, yearFirstMonth, yearFirstYear);
-}
-
-bool _isValidDateParts(int? day, int? month, int? year) {
-  if (day == null || month == null || year == null) return false;
-  if (year < 1900 || year > 2099) return false;
-  if (month < 1 || month > 12) return false;
-  if (day < 1 || day > 31) return false;
-  return true;
-}
-
 bool _isLikelyName(String value) {
   final cleaned = _cleanValue(value);
   final normalized = _normalizeForSearch(cleaned);
@@ -3305,14 +1861,6 @@ bool _isLikelyName(String value) {
   if (RegExp(r'\d').hasMatch(cleaned)) return false;
   if (RegExp(r'[./\\]').hasMatch(cleaned)) return false;
   if (cleaned.split(RegExp(r'\s+')).length > 5) return false;
-  return !_isDocumentKeyword(normalized);
-}
-
-bool _isLikelyLicenseNumber(String candidate) {
-  final normalized = _normalizeForSearch(candidate);
-  final digits = normalized.replaceAll(RegExp(r'\D'), '');
-  if (normalized.length < 5 || normalized.length > 18) return false;
-  if (digits.length < 4) return false;
   return !_isDocumentKeyword(normalized);
 }
 
@@ -3367,13 +1915,4 @@ String _cleanValue(String value) {
       .replaceFirst(RegExp(r'[\s:\-#/().]+$'), '')
       .replaceAll(RegExp(r'\s+'), ' ')
       .trim();
-}
-
-String? _combineName(String? firstName, String? lastName) {
-  final combined = [
-    firstName?.trim(),
-    lastName?.trim(),
-  ].where((part) => part != null && part.isNotEmpty).join(' ');
-
-  return combined.isEmpty ? null : combined;
 }

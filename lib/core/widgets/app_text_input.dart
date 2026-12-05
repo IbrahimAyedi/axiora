@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 // widget reusable mte3 text input
 class AppTextInput extends StatelessWidget {
@@ -12,6 +13,10 @@ class AppTextInput extends StatelessWidget {
     this.obscureText = false,
     this.maxLines = 1,
     this.prefixIcon,
+    this.readOnly = false,
+    this.inputFormatters,
+    this.autovalidateMode,
+    this.suffix,
   });
 
   // label eli yban fou9/dakhel input
@@ -38,29 +43,35 @@ class AppTextInput extends StatelessWidget {
   // icon optionnel fi lowel input
   final IconData? prefixIcon;
 
+  // true bech input yisar read-only
+  final bool readOnly;
+
+  final List<TextInputFormatter>? inputFormatters;
+  final AutovalidateMode? autovalidateMode;
+  final Widget? suffix;
+
   @override
   Widget build(BuildContext context) {
     return TextFormField(
-      // text controller
       controller: controller,
-
-      // validation function
       validator: validator,
-
-      // keyboard type
       keyboardType: keyboardType,
-
-      // hide text ken password
       obscureText: obscureText,
-
-      // max lines mte3 input
       maxLines: maxLines,
-
-      // decoration mte3 input
+      readOnly: readOnly,
+      inputFormatters: inputFormatters,
+      autovalidateMode: autovalidateMode,
       decoration: InputDecoration(
         labelText: label,
         hintText: hint,
         prefixIcon: prefixIcon != null ? Icon(prefixIcon) : null,
+        suffixIcon: suffix,
+        filled: readOnly,
+        fillColor: readOnly
+            ? Theme.of(
+                context,
+              ).colorScheme.surfaceContainerHighest.withValues(alpha: 0.4)
+            : null,
       ),
     );
   }

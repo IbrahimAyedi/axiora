@@ -3,9 +3,15 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
 import '../../../../app/router/route_names.dart';
+import '../../../../app/theme/app_colors.dart';
+import '../../../../app/theme/app_tokens.dart';
 import '../../../../core/models/constat.dart';
 import '../../../../core/providers/app_session_provider.dart';
+import '../../../../core/services/insurance_summary_mapper.dart';
 import '../../../../core/widgets/app_button.dart';
+import '../../../../core/widgets/app_badge.dart';
+import '../../../../core/widgets/axiora_reveal.dart';
+import '../../../../core/widgets/empty_state.dart';
 import '../../../../core/widgets/app_page_scaffold.dart';
 import '../../../../core/widgets/section_card.dart';
 
@@ -21,64 +27,98 @@ class ConstatSuccessScreen extends ConsumerWidget {
 
     // constat eli tsubmita
     final constat = session.activeConstat;
+    if (constat == null || constat.status != ConstatStatus.submitted) {
+      return AppPageScaffold(
+        backFallback: RouteNames.homePath,
+        title: 'Suivi de la déclaration',
+        body: Column(
+          children: [
+            const EmptyState(
+              message: 'Confirmation indisponible',
+              subtitle:
+                  'Consultez votre historique pour retrouver l’état du dossier.',
+              icon: Icons.assignment_outlined,
+            ),
+            AppButton(
+              label: 'Voir l’historique',
+              onPressed: () => context.go(RouteNames.historyPath),
+            ),
+          ],
+        ),
+      );
+    }
 
     // theme mte3 app
     final theme = Theme.of(context);
 
     // insurance snapshot mte3 Party A
     final partyASnap =
-        constat?.partyAInsuranceSnapshot ?? constat?.insuranceSnapshot;
+        constat.partyAInsuranceSnapshot ?? constat.insuranceSnapshot;
 
     // insurance target mte3 Party B
-    final partyBSnap = constat?.partyBTargetInsuranceSnapshot;
+    final partyBSnap = constat.partyBTargetInsuranceSnapshot;
 
     // true ken fama other party insurance
     final hasPartyB = partyBSnap != null;
 
     // approval status: none, pending, accepted, rejected
-    final approvalStatus = constat?.approvalStatus ?? 'none';
+    final approvalStatus = constat.approvalStatus;
+    final awaitingPartyB = constat.awaitsPartyBRegistration;
 
     return AppPageScaffold(
-      title: 'Déclaration terminée',
+      backFallback: RouteNames.homePath,
+      title: 'Déclaration enregistrée',
       body: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          // success hero card
           Container(
-            padding: const EdgeInsets.all(24),
+            padding: const EdgeInsets.all(AppSpacing.gutter),
             decoration: BoxDecoration(
-              color: const Color(0xFFEAF7EF),
-              borderRadius: BorderRadius.circular(28),
-              border: Border.all(color: const Color(0xFFA5D6B0)),
+              color: AppColors.successLight,
+              borderRadius: BorderRadius.circular(AppRadius.hero),
+              border: Border.all(
+                color: AppColors.success.withValues(alpha: .24),
+              ),
             ),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                // success icon
-                const Icon(
-                  Icons.task_alt_outlined,
-                  size: 40,
-                  color: Color(0xFF2E7D32),
+                const AxioraReveal(
+                  child: Icon(
+                    Icons.task_alt_outlined,
+                    size: 48,
+                    color: AppColors.success,
+                  ),
                 ),
-                const SizedBox(height: 20),
-
+                const SizedBox(height: AppSpacing.sm),
                 Text(
-                  'Déclaration soumise',
-                  style: theme.textTheme.headlineSmall,
+                  'Votre constat a été enregistré',
+                  style: theme.textTheme.headlineSmall?.copyWith(
+                    color: AppColors.textPrimary,
+                  ),
                 ),
-                const SizedBox(height: 10),
-
-                // message yتبدل حسب Party B w approval status
+                const SizedBox(height: AppSpacing.xs),
+                if (awaitingPartyB) ...[
+                  const AppBadge(
+                    label: 'En attente d’identification de la partie B',
+                    icon: Icons.schedule_outlined,
+                    backgroundColor: AppColors.warningLight,
+                    foregroundColor: AppColors.warning,
+                  ),
+                  const SizedBox(height: AppSpacing.xs),
+                ],
                 Text(
-                  _submissionMessage(hasPartyB, approvalStatus),
+                  awaitingPartyB
+                      ? 'La partie B recevra une notification après validation indépendante de son contrat.'
+                      : _submissionMessage(hasPartyB, approvalStatus),
                   style: theme.textTheme.bodyMedium?.copyWith(
-                    color: const Color(0xFF2E7D32),
+                    color: AppColors.textMuted,
                   ),
                 ),
               ],
             ),
           ),
-          const SizedBox(height: 16),
+          const SizedBox(height: AppSpacing.md),
 
           // section mte3 submission summary
           SectionCard(
@@ -86,19 +126,13 @@ class ConstatSuccessScreen extends ConsumerWidget {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                _SummaryRow(
-                  'Numéro de référence',
-                  constat?.referenceNumber ?? '--',
-                ),
-                _SummaryRow(
-                  'Statut',
-                  _statusLabel(constat?.status ?? ConstatStatus.draft),
-                ),
+                _SummaryRow('Numéro de référence', constat.referenceNumber),
+                _SummaryRow('Statut', constat.workflowLabel),
 
-                if (constat?.submittedAt != null)
+                if (constat.submittedAt != null)
                   _SummaryRow(
                     'Soumis le',
-                    _formatDateTime(constat!.submittedAt!),
+                    _formatDateTime(constat.submittedAt!),
                   ),
               ],
             ),
@@ -113,15 +147,15 @@ class ConstatSuccessScreen extends ConsumerWidget {
               children: [
                 _SummaryRow(
                   'Immatriculation',
-                  (constat?.vehicleSnapshot?['plateNumber'] as String?) ?? '--',
+                  (constat.vehicleSnapshot?['plateNumber'] as String?) ?? '--',
                 ),
                 _SummaryRow(
                   'Marque',
-                  (constat?.vehicleSnapshot?['brand'] as String?) ?? '--',
+                  (constat.vehicleSnapshot?['brand'] as String?) ?? '--',
                 ),
                 _SummaryRow(
                   'Modèle',
-                  (constat?.vehicleSnapshot?['model'] as String?) ?? '--',
+                  (constat.vehicleSnapshot?['model'] as String?) ?? '--',
                 ),
               ],
             ),
@@ -135,21 +169,23 @@ class ConstatSuccessScreen extends ConsumerWidget {
               children: [
                 _SummaryRow(
                   'Compagnie',
-                  (partyASnap?['companyName'] as String?) ??
-                      session.mainInsuranceProfile?.companyName ??
-                      '--',
+                  InsuranceSummaryMapper.companyName(
+                    partyASnap,
+                    fallback: session.mainInsuranceProfile,
+                  ),
                 ),
                 _SummaryRow(
                   'Numéro d\'assurance',
-                  (partyASnap?['insuranceNumber'] as String?) ??
-                      session.mainInsuranceProfile?.insuranceNumber ??
-                      '--',
+                  InsuranceSummaryMapper.contractNumber(
+                    partyASnap,
+                    fallback: session.mainInsuranceProfile,
+                  ),
                 ),
               ],
             ),
           ),
 
-          if (hasPartyB) ...[
+          if (hasPartyB && !awaitingPartyB) ...[
             const SizedBox(height: 16),
 
             SectionCard(
@@ -159,11 +195,11 @@ class ConstatSuccessScreen extends ConsumerWidget {
                 children: [
                   _SummaryRow(
                     'Compagnie',
-                    (partyBSnap['companyName'] as String?) ?? '--',
+                    InsuranceSummaryMapper.companyName(partyBSnap),
                   ),
                   _SummaryRow(
                     'Numéro d\'assurance',
-                    (partyBSnap['insuranceNumber'] as String?) ?? '--',
+                    InsuranceSummaryMapper.contractNumber(partyBSnap),
                   ),
                 ],
               ),
@@ -183,6 +219,14 @@ class ConstatSuccessScreen extends ConsumerWidget {
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
                 AppButton(
+                  label: 'Consulter le dossier',
+                  icon: Icons.assignment_outlined,
+                  variant: AppButtonVariant.secondary,
+                  onPressed: () =>
+                      context.push(RouteNames.constatDetailPath(constat.id)),
+                ),
+                const SizedBox(height: AppSpacing.sm),
+                AppButton(
                   label: 'Retour au tableau de bord',
                   icon: Icons.home_outlined,
                   onPressed: () => context.go(RouteNames.homePath),
@@ -193,7 +237,7 @@ class ConstatSuccessScreen extends ConsumerWidget {
                   label: 'Voir l\'historique',
                   icon: Icons.history_outlined,
                   variant: AppButtonVariant.secondary,
-                  onPressed: () => context.push(RouteNames.historyPath),
+                  onPressed: () => context.go(RouteNames.historyPath),
                 ),
               ],
             ),
@@ -222,15 +266,15 @@ class _ApprovalStatusRow extends StatelessWidget {
       case 'pending':
         icon = Icons.pending_outlined;
         color = Colors.orange.shade700;
-        label = "En attente — l'assureur de l'autre partie n'a pas encore répondu";
+        label = 'En attente de confirmation de la partie B';
       case 'accepted':
         icon = Icons.check_circle_outline;
         color = Colors.green.shade700;
-        label = "Accepté — l'assureur de l'autre partie a confirmé";
+        label = 'Confirmé par la partie B';
       case 'rejected':
         icon = Icons.cancel_outlined;
         color = Colors.red.shade700;
-        label = "Refusé — l'assureur de l'autre partie a décliné";
+        label = 'Refusé par la partie B';
       default:
         icon = Icons.hourglass_empty_outlined;
         color = Colors.grey.shade600;
@@ -293,24 +337,12 @@ class _SummaryRow extends StatelessWidget {
 
 // message mte3 success يتبدل حسب fama Party B w approval status
 String _submissionMessage(bool hasPartyB, String approvalStatus) {
-  if (!hasPartyB) {
-    return 'Votre constat a été enregistré. Vous pouvez le suivre dans votre historique.';
-  }
+  if (!hasPartyB) return 'Vous pouvez suivre le dossier dans votre historique.';
   return switch (approvalStatus) {
-    'pending' =>
-      "Votre constat a été enregistré. Une demande d'approbation a été envoyée à l'assureur de l'autre partie.",
-    'accepted' =>
-      "Votre constat a été accepté par l'assureur de l'autre partie.",
-    'rejected' => "Votre constat a été refusé par l'assureur de l'autre partie.",
-    _ =>
-      "Votre constat a été enregistré. Envoi de la demande d'approbation en cours…",
-  };
-}
-
-String _statusLabel(ConstatStatus status) {
-  return switch (status) {
-    ConstatStatus.draft => 'Brouillon',
-    ConstatStatus.submitted => 'Soumis',
+    'pending' => 'La confirmation de la partie B est attendue.',
+    'accepted' => 'La partie B a confirmé le constat.',
+    'rejected' => 'La partie B a refusé le constat.',
+    _ => 'Vous pouvez suivre le dossier dans votre historique.',
   };
 }
 

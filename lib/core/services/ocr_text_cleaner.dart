@@ -27,6 +27,8 @@ class OcrTextCleaner {
       rawText: cleaned,
       lines: cleanedLines,
       processedAt: raw.processedAt,
+      positionedLines: raw.positionedLines,
+      positionedElements: raw.positionedElements,
     );
   }
 
@@ -116,10 +118,16 @@ class OcrTextCleaner {
     (RegExp(r'\bCITROËN\b', caseSensitive: false), 'CITROEN'),
 
     // Mercedes-Benz — "2" for "Z", "5" for "S", missing hyphen
-    (RegExp(r'\bMERCEDES[\s\-]*BEN[Z2S]\b', caseSensitive: false), 'MERCEDES-BENZ'),
+    (
+      RegExp(r'\bMERCEDES[\s\-]*BEN[Z2S]\b', caseSensitive: false),
+      'MERCEDES-BENZ',
+    ),
     (RegExp(r'\bMERCEDES[\s\-]*BENS\b', caseSensitive: false), 'MERCEDES-BENZ'),
     (RegExp(r'\bMERCEDES[\s\-]*BEN2\b', caseSensitive: false), 'MERCEDES-BENZ'),
-    (RegExp(r'\bMERCEDES\b', caseSensitive: false), 'MERCEDES-BENZ'),
+    (
+      RegExp(r'\bMERCEDES\b(?![\s\-]*BEN[Z2S]\b)', caseSensitive: false),
+      'MERCEDES-BENZ',
+    ),
 
     // Opel — leading "0" misread
     (RegExp(r'\b0PEL\b', caseSensitive: false), 'OPEL'),
@@ -194,7 +202,9 @@ class OcrTextCleaner {
         // Preserve original casing style: if source was all-caps keep all-caps,
         // otherwise use canonical form.
         final src = m.group(0) ?? '';
-        return src == src.toUpperCase() ? replacement.toUpperCase() : replacement;
+        return src == src.toUpperCase()
+            ? replacement.toUpperCase()
+            : replacement;
       });
     }
     return result;
@@ -207,8 +217,14 @@ class OcrTextCleaner {
   static final List<(RegExp, String)> _insuranceCorrections = [
     (RegExp(r'\bBNA\s+ASSURANCES?\b', caseSensitive: false), 'BNA ASSURANCES'),
     (RegExp(r'\bAMI\s+ASSURANCES?\b', caseSensitive: false), 'AMI ASSURANCES'),
-    (RegExp(r'\bZ[1I]T[O0]UNA\s+TAKAF[U]L\b', caseSensitive: false), 'ZITOUNA TAKAFUL'),
-    (RegExp(r'\bATT[1I]JAR[1I]\s+ASSURANCE\b', caseSensitive: false), 'ATTIJARI ASSURANCE'),
+    (
+      RegExp(r'\bZ[1I]T[O0]UNA\s+TAKAF[U]L\b', caseSensitive: false),
+      'ZITOUNA TAKAFUL',
+    ),
+    (
+      RegExp(r'\bATT[1I]JAR[1I]\s+ASSURANCE\b', caseSensitive: false),
+      'ATTIJARI ASSURANCE',
+    ),
     (RegExp(r'\bMAGHREB[1I]A\b', caseSensitive: false), 'MAGHREBIA'),
     (RegExp(r'\bC[O0]TUNACE\b', caseSensitive: false), 'COTUNACE'),
     (RegExp(r'\bASTREE\b', caseSensitive: false), 'ASTREE'),
@@ -223,7 +239,9 @@ class OcrTextCleaner {
     for (final (pattern, replacement) in _insuranceCorrections) {
       result = result.replaceAllMapped(pattern, (m) {
         final src = m.group(0) ?? '';
-        return src == src.toUpperCase() ? replacement.toUpperCase() : replacement;
+        return src == src.toUpperCase()
+            ? replacement.toUpperCase()
+            : replacement;
       });
     }
     return result;

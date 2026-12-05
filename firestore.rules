@@ -1,58 +1,594 @@
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
-
-    // Users can fully read and write their own data tree.
-    match /users/{userId}/{document=**} {
-      allow read, write: if request.auth != null && request.auth.uid == userId;
+    function isAuthenticated() {
+      return request.auth != null;
     }
 
-    // Override for notifications subcollection only:
-    // Any authenticated user may CREATE or UPDATE a notification for another user.
-    // UPDATE is required because deterministic notification IDs (e.g. notif_response_{id})
-    // are written with SetOptions(merge:true) — on a second write this is an update
-    // operation and the bare `allow create` rule would cause permission-denied.
-    // Read and delete remain owner-only via the rule above.
-    match /users/{userId}/notifications/{notifId} {
-      allow create, update: if request.auth != null;
+    function isOwner(ownerUid) {
+      return isAuthenticated() && request.auth.uid == ownerUid;
     }
 
-    // Cross-user constat access for the approval workflow.
-    // Party B (the designated approver) must be able to:
-    //   • READ  the constat to display it after tapping the notification.
-    //   • UPDATE it to save their Party B info and record accept/reject.
-    // The owner already has full access via the /users/{userId}/{document=**}
-    // rule above; this rule is additive for the approver only.
-    match /users/{userId}/constats/{constatId} {
-      allow read, update: if request.auth != null
+    function isAssignedPartyB() {
+      return isAuthenticated()
           && resource.data.approvalRequestedToUid == request.auth.uid;
     }
 
-    // Admin final-approval: any authenticated user may update an accepted
-    // constat to write the three adminReview* fields. The guard on
-    // resource.data.approvalStatus ensures only already-accepted constats
-    // can receive this update; the guard on request.resource.data.adminReviewStatus
-    // ensures the write is specifically the admin-approval transition.
-    match /users/{userId}/constats/{constatId} {
-      allow update: if request.auth != null
+    function isAdmin() {
+      return isAuthenticated()
+          && request.auth.token.get('firebase', {})
+              .get('sign_in_second_factor', '') == 'totp'
+          && exists(/databases/$(database)/documents/users/$(request.auth.uid))
+          && get(/databases/$(database)/documents/users/$(request.auth.uid))
+              .data.get('role', '') == 'admin';
+    }
+
+    function changedOnly(fields) {
+      return request.resource.data.diff(resource.data).affectedKeys().hasOnly(fields);
+    }
+
+    function immutableIdentityUnchanged() {
+      return request.resource.data.id == resource.data.id
+          && request.resource.data.userId == resource.data.userId
+          && request.resource.data.createdAt == resource.data.createdAt
+          && request.resource.data.get('clientRequestId', '')
+              == resource.data.get('clientRequestId', '');
+    }
+
+    function isDraft() {
+      return resource.data.status == 'draft';
+    }
+
+    function isSubmitted() {
+      return resource.data.status == 'submitted';
+    }
+
+    function isWaitingPartyB() {
+      return isSubmitted() && resource.data.approvalStatus == 'pending';
+    }
+
+    function isCorrectionRequested() {
+      return isSubmitted()
+          && resource.data.approvalStatus in ['correction', 'correction_requested'];
+    }
+
+    function isWaitingAdmin() {
+      return isSubmitted()
           && resource.data.approvalStatus == 'accepted'
-          && request.resource.data.adminReviewStatus == 'approved';
+          && resource.data.get('adminReviewStatus', '') == '';
     }
 
-    // Insurance-number → user lookup table.
-    // Any authenticated user may read (needed for approval lookup) and create
-    // their own entry. Updates are owner-only.
-    match /insurance_users/{insuranceNumber} {
-      allow read: if request.auth != null;
-      allow create: if request.auth != null;
-      allow update, delete: if request.auth != null
-          && request.auth.uid == resource.data.uid;
+    function isFinalAdminState() {
+      return isSubmitted()
+          && resource.data.approvalStatus == 'accepted'
+          && resource.data.adminReviewStatus in ['approved', 'rejected'];
     }
 
-    // Mirror of accepted constats for admin review.
+    function ownerMasterCreateFields() {
+      return [
+        'id', 'userId', 'referenceNumber', 'status',
+        'accidentDateTime', 'accidentLocation', 'accidentDescription', 'notes',
+        'extractedEntities', 'driverProfileId', 'vehicleProfileId',
+        'insuranceProfileId', 'driverSnapshot', 'vehicleSnapshot',
+        'insuranceSnapshot', 'photoScanIds', 'supportingDocumentScanIds',
+        'isAutoFilled', 'submittedAt', 'createdAt', 'updatedAt',
+        'approvalStatus', 'partyAInsuranceSnapshot',
+        'partyBTargetInsuranceSnapshot', 'clientRequestId'
+      ];
+    }
+
+    function ownerDraftMutableFields() {
+      return [
+        'accidentDateTime', 'accidentLocation', 'accidentDescription', 'notes',
+        'extractedEntities', 'driverProfileId', 'vehicleProfileId',
+        'insuranceProfileId', 'driverSnapshot', 'vehicleSnapshot',
+        'insuranceSnapshot', 'photoScanIds', 'supportingDocumentScanIds',
+        'isAutoFilled', 'updatedAt', 'partyAInsuranceSnapshot',
+        'partyBTargetInsuranceSnapshot'
+      ];
+    }
+
+    function validOwnerMasterCreate(ownerUid, constatId) {
+      return isOwner(ownerUid)
+          && request.resource.data.keys().hasAll([
+            'id', 'userId', 'referenceNumber', 'status', 'photoScanIds',
+            'supportingDocumentScanIds', 'isAutoFilled', 'createdAt',
+            'updatedAt', 'approvalStatus'
+          ])
+          && request.resource.data.keys().hasOnly(ownerMasterCreateFields())
+          && request.resource.data.id == constatId
+          && request.resource.data.userId == ownerUid
+          && request.resource.data.referenceNumber is string
+          && request.resource.data.createdAt is string
+          && request.resource.data.updatedAt is string
+          && request.resource.data.status in ['draft', 'submitted']
+          && request.resource.data.approvalStatus == 'none'
+          && (
+            !('clientRequestId' in request.resource.data)
+            || (
+              request.resource.data.clientRequestId is string
+              && request.resource.data.clientRequestId.size() > 0
+            )
+          )
+          && (
+            request.resource.data.status == 'draft'
+            || 'clientRequestId' in request.resource.data
+          );
+    }
+
+    function stableSubmissionIdentity(constatId) {
+      return request.resource.data.id == resource.data.id
+          && request.resource.data.userId == resource.data.userId
+          && request.resource.data.createdAt == resource.data.createdAt
+          && request.resource.data.clientRequestId is string
+          && request.resource.data.clientRequestId.size() > 0
+          && (
+            !('clientRequestId' in resource.data)
+            || request.resource.data.clientRequestId
+                == resource.data.clientRequestId
+          );
+    }
+
+    function validPartyBEditBase(ownerUid, constatId) {
+      return !isOwner(ownerUid)
+          && isAssignedPartyB()
+          && resource.data.userId == ownerUid
+          && resource.data.id == constatId
+          && isWaitingPartyB();
+    }
+
+    function validCorrectionAppend() {
+      let oldHistory = resource.data.get('partyBCorrectionRequests', []);
+      let newHistory = request.resource.data.get('partyBCorrectionRequests', []);
+      let appended = newHistory[newHistory.size() - 1];
+      return oldHistory is list
+          && newHistory is list
+          && newHistory.size() == oldHistory.size() + 1
+          && newHistory.removeAll([appended]) == oldHistory
+          && (
+            oldHistory.size() == 0
+            || (
+              oldHistory[oldHistory.size() - 1].get('resolvedAt', null) != null
+              && oldHistory[oldHistory.size() - 1].get('resolvedByUid', null) != null
+            )
+          )
+          && appended is map
+          && appended.keys().hasAll(['id', 'requestedByUid', 'requestedAt', 'reason'])
+          && appended.keys().hasOnly(['id', 'requestedByUid', 'requestedAt', 'reason'])
+          && appended.id is string
+          && appended.id.size() > 0
+          && appended.requestedByUid == request.auth.uid
+          && appended.requestedAt is string
+          && appended.requestedAt.size() > 0
+          && appended.reason is string
+          && appended.reason.size() > 0;
+    }
+
+    function validLastCorrectionResolution(ownerUid) {
+      let oldHistory = resource.data.get('partyBCorrectionRequests', []);
+      let newHistory = request.resource.data.get('partyBCorrectionRequests', []);
+      let oldLast = oldHistory[oldHistory.size() - 1];
+      let newLast = newHistory[newHistory.size() - 1];
+      return oldHistory is list
+          && newHistory is list
+          && oldHistory.size() > 0
+          && newHistory.size() == oldHistory.size()
+          && oldLast is map
+          && newLast is map
+          && oldLast.get('resolvedAt', null) == null
+          && oldLast.get('resolvedByUid', null) == null
+          && newLast.diff(oldLast).affectedKeys().hasOnly(['resolvedAt', 'resolvedByUid'])
+          && newLast.resolvedAt is string
+          && newLast.resolvedAt.size() > 0
+          && newLast.resolvedByUid == ownerUid
+          && newHistory.removeAll([newLast]) == oldHistory.removeAll([oldLast]);
+    }
+
+    function noPriorAdminDecision() {
+      return !('adminReviewStatus' in resource.data)
+          || resource.data.adminReviewStatus == null
+          || resource.data.adminReviewStatus == '';
+    }
+
+    function validAdminDecision() {
+      return isAdmin()
+          && isWaitingAdmin()
+          && noPriorAdminDecision()
+          && changedOnly([
+            'adminReviewStatus', 'adminReviewComment',
+            'adminReviewedAt', 'adminReviewedByUid'
+          ])
+          && request.resource.data.adminReviewStatus in ['approved', 'rejected']
+          && request.resource.data.adminReviewedAt is string
+          && request.resource.data.adminReviewedAt.size() > 0
+          && request.resource.data.adminReviewedByUid == request.auth.uid
+          && (
+            request.resource.data.adminReviewStatus == 'approved'
+            || (
+              request.resource.data.adminReviewComment is string
+              && request.resource.data.adminReviewComment.size() > 0
+            )
+          );
+    }
+
+    function validNotificationBase(userId, notifId) {
+      return request.resource.data.keys().hasAll([
+            'id', 'userId', 'type', 'title', 'body', 'constatId',
+            'ownerUid', 'read', 'createdAt'
+          ])
+          && request.resource.data.keys().hasOnly([
+            'id', 'userId', 'type', 'title', 'body', 'constatId',
+            'ownerUid', 'read', 'createdAt'
+          ])
+          && request.resource.data.id == notifId
+          && request.resource.data.userId == userId
+          && request.resource.data.read == false
+          && request.resource.data.createdAt is string
+          && request.resource.data.createdAt.size() > 0;
+    }
+
+    function validPartyBNotification(userId, notifId) {
+      let data = request.resource.data;
+      let master = get(
+        /databases/$(database)/documents/users/$(data.ownerUid)/constats/$(data.constatId)
+      ).data;
+      return validNotificationBase(userId, notifId)
+          && exists(
+            /databases/$(database)/documents/users/$(data.ownerUid)/constats/$(data.constatId)
+          )
+          && master.userId == data.ownerUid
+          && master.id == data.constatId
+          && master.status == 'submitted'
+          && master.approvalRequestedToUid == request.auth.uid
+          && data.userId == data.ownerUid
+          && data.type == 'constat_response'
+          && (
+            (
+              master.approvalStatus == 'accepted'
+              && notifId == 'notif_response_' + data.constatId
+              && data.title == 'Constat accepted'
+              && data.body == 'The other party has accepted your constat.'
+            )
+            || (
+              master.approvalStatus == 'rejected'
+              && notifId == 'notif_response_' + data.constatId
+              && data.title == 'Constat rejected'
+              && data.body == 'The other party has rejected your constat.'
+            )
+            || (
+              master.approvalStatus == 'correction'
+              && notifId == 'notif_correction_' + data.constatId
+              && data.title == 'Correction Requested'
+              && data.body == 'The other party has requested corrections to the constat.'
+            )
+          );
+    }
+
+    function validOwnerReconfirmNotification(userId, notifId) {
+      let data = request.resource.data;
+      let master = get(
+        /databases/$(database)/documents/users/$(data.ownerUid)/constats/$(data.constatId)
+      ).data;
+      return validNotificationBase(userId, notifId)
+          && exists(
+            /databases/$(database)/documents/users/$(data.ownerUid)/constats/$(data.constatId)
+          )
+          && request.auth.uid == data.ownerUid
+          && master.userId == data.ownerUid
+          && master.id == data.constatId
+          && master.status == 'submitted'
+          && master.approvalStatus == 'pending'
+          && master.partyAReconfirmedAt != null
+          && master.approvalRequestedToUid == userId
+          && notifId == 'notif_reconfirm_' + data.constatId
+          && data.type == 'constat_request'
+          && data.title == 'Constat Corrected'
+          && data.body == 'The constat has been corrected. Please review it again.';
+    }
+
+    function validAdminDecisionNotification(userId, notifId) {
+      let data = request.resource.data;
+      let master = get(
+        /databases/$(database)/documents/users/$(data.ownerUid)/constats/$(data.constatId)
+      ).data;
+      return isAdmin()
+          && validNotificationBase(userId, notifId)
+          && exists(
+            /databases/$(database)/documents/users/$(data.ownerUid)/constats/$(data.constatId)
+          )
+          && master.userId == data.ownerUid
+          && master.id == data.constatId
+          && master.status == 'submitted'
+          && master.approvalStatus == 'accepted'
+          && (userId == data.ownerUid || userId == master.approvalRequestedToUid)
+          && (
+            (
+              master.adminReviewStatus == 'approved'
+              && data.type == 'admin_approval'
+              && notifId == 'notif_admin_approved_' + data.constatId
+            )
+            || (
+              master.adminReviewStatus == 'rejected'
+              && data.type == 'admin_rejection'
+              && notifId == 'notif_admin_rejected_' + data.constatId
+            )
+          );
+    }
+
+    match /users/{userId} {
+      allow read: if isOwner(userId) || isAdmin();
+
+      allow create: if isOwner(userId)
+          && request.resource.data.keys().hasAll(['uid'])
+          && request.resource.data.keys().hasOnly([
+            'uid', 'firstName', 'lastName', 'fullName', 'phone', 'email', 'createdAt'
+          ])
+          && request.resource.data.uid == userId
+          && !('role' in request.resource.data)
+          && !('insuranceNumber' in request.resource.data)
+          && (
+            !('email' in request.resource.data)
+            || (
+              'email' in request.auth.token
+              && request.resource.data.email == request.auth.token.email
+            )
+          );
+
+      allow update: if isOwner(userId)
+          && request.resource.data.uid == resource.data.uid
+          && changedOnly(['firstName', 'lastName', 'fullName', 'phone']);
+
+      // PART 5 CUTOVER: Insurance number writes delegated to registerUser callable
+      // allow update: if isAdmin() && changedOnly(['insuranceNumber']) ...
+    }
+
+    match /users/{ownerUid}/constats/{constatId} {
+      allow read: if isOwner(ownerUid)
+          || isAdmin()
+          || (
+            isAssignedPartyB()
+            && resource.data.userId == ownerUid
+            && resource.data.id == constatId
+            && isSubmitted()
+          );
+
+      allow create: if validOwnerMasterCreate(ownerUid, constatId);
+
+      allow update: if isOwner(ownerUid)
+          && isDraft()
+          && request.resource.data.status == 'draft'
+          && request.resource.data.approvalStatus == 'none'
+          && immutableIdentityUnchanged()
+          && changedOnly(ownerDraftMutableFields())
+          && request.resource.data.diff(resource.data).affectedKeys().hasAny(
+            ownerDraftMutableFields()
+          );
+
+      allow update: if isOwner(ownerUid)
+          && isDraft()
+          && resource.data.approvalStatus == 'none'
+          && request.resource.data.status == 'submitted'
+          && request.resource.data.approvalStatus == 'none'
+          && stableSubmissionIdentity(constatId)
+          && changedOnly(ownerDraftMutableFields().concat(['status', 'clientRequestId']))
+          && request.resource.data.diff(resource.data).affectedKeys().hasAny(['status']);
+
+      allow delete: if isOwner(ownerUid) && isDraft();
+
+      allow update: if validPartyBEditBase(ownerUid, constatId)
+          && changedOnly(['partyBDriverSnapshot', 'updatedAt'])
+          && request.resource.data.diff(resource.data).affectedKeys()
+              .hasAny(['partyBDriverSnapshot']);
+
+      allow update: if validPartyBEditBase(ownerUid, constatId)
+          && changedOnly(['partyBVehicleSnapshot', 'updatedAt'])
+          && request.resource.data.diff(resource.data).affectedKeys()
+              .hasAny(['partyBVehicleSnapshot']);
+
+      allow update: if validPartyBEditBase(ownerUid, constatId)
+          && changedOnly([
+            'partyBInsuranceSnapshot', 'partyBCompletedAt',
+            'partyBCompletedByUid', 'updatedAt'
+          ])
+          && request.resource.data.diff(resource.data).affectedKeys()
+              .hasAny(['partyBInsuranceSnapshot'])
+          && request.resource.data.partyBCompletedAt is string
+          && request.resource.data.partyBCompletedByUid == request.auth.uid;
+
+      allow update: if validPartyBEditBase(ownerUid, constatId)
+          && changedOnly([
+            'approvalStatus', 'approvalResponse', 'approvalRespondedAt',
+            'updatedAt', 'partyBConfirmedAt', 'partyBConfirmedByUid'
+          ])
+          && request.resource.data.approvalStatus == 'accepted'
+          && request.resource.data.approvalResponse == 'accepted'
+          && request.resource.data.partyBConfirmedAt is string
+          && request.resource.data.partyBConfirmedByUid == request.auth.uid;
+
+      allow update: if validPartyBEditBase(ownerUid, constatId)
+          && changedOnly([
+            'approvalStatus', 'approvalResponse', 'approvalRespondedAt',
+            'updatedAt', 'partyBRejectedAt', 'partyBRejectedByUid',
+            'partyBRejectionReason'
+          ])
+          && request.resource.data.approvalStatus == 'rejected'
+          && request.resource.data.approvalResponse == 'rejected'
+          && request.resource.data.partyBRejectedAt is string
+          && request.resource.data.partyBRejectedByUid == request.auth.uid
+          && request.resource.data.partyBRejectionReason is string
+          && request.resource.data.partyBRejectionReason.size() > 0;
+
+      allow update: if validPartyBEditBase(ownerUid, constatId)
+          && changedOnly([
+            'approvalStatus', 'correctionReason', 'updatedAt',
+            'partyBCorrectionRequests'
+          ])
+          && request.resource.data.approvalStatus == 'correction'
+          && request.resource.data.correctionReason is string
+          && request.resource.data.correctionReason.size() > 0
+          && validCorrectionAppend();
+
+      allow update: if isOwner(ownerUid)
+          && isCorrectionRequested()
+          && request.resource.data.status == 'submitted'
+          && request.resource.data.approvalStatus == resource.data.approvalStatus
+          && immutableIdentityUnchanged()
+          && changedOnly([
+            'accidentDateTime', 'accidentLocation', 'accidentDescription',
+            'notes', 'driverProfileId', 'vehicleProfileId',
+            'insuranceProfileId', 'driverSnapshot', 'vehicleSnapshot',
+            'insuranceSnapshot', 'photoScanIds', 'supportingDocumentScanIds',
+            'updatedAt', 'partyAInsuranceSnapshot',
+            'partyBTargetInsuranceSnapshot'
+          ]);
+
+      allow update: if isOwner(ownerUid)
+          && isCorrectionRequested()
+          && request.resource.data.status == 'submitted'
+          && request.resource.data.approvalStatus == 'pending'
+          && immutableIdentityUnchanged()
+          && changedOnly([
+            'approvalStatus', 'approvalRequestedAt', 'partyAReconfirmedAt',
+            'updatedAt', 'partyBRejectionReason', 'partyBRejectedAt',
+            'partyBRejectedByUid', 'partyBConfirmedAt',
+            'partyBConfirmedByUid', 'correctionReason',
+            'partyBCorrectionRequests'
+          ])
+          && request.resource.data.partyAReconfirmedAt is string
+          && request.resource.data.partyBRejectionReason == null
+          && request.resource.data.partyBRejectedAt == null
+          && request.resource.data.partyBRejectedByUid == null
+          && request.resource.data.partyBConfirmedAt == null
+          && request.resource.data.partyBConfirmedByUid == null
+          && request.resource.data.correctionReason == null
+          && validLastCorrectionResolution(ownerUid);
+
+      // PART 5 CUTOVER: Admin decision writes delegated to adminDecision callable
+      // allow update: if validAdminDecision();
+    }
+
+    match /users/{ownerUid}/scans/{scanId} {
+      allow read: if isOwner(ownerUid) || isAdmin();
+
+      allow create: if isOwner(ownerUid)
+          && request.resource.data.id == scanId
+          && request.resource.data.userId == ownerUid;
+
+      allow update: if isOwner(ownerUid)
+          && request.resource.data.id == resource.data.id
+          && request.resource.data.userId == resource.data.userId
+          && request.resource.data.userId == ownerUid
+          && request.resource.data.createdAt == resource.data.createdAt;
+    }
+
+    match /users/{ownerUid}/profile/{profileDoc} {
+      allow read: if isOwner(ownerUid) || isAdmin();
+
+      allow create: if isOwner(ownerUid)
+          && profileDoc == 'insurance'
+          && request.resource.data.keys().hasAll([
+            'id', 'userId', 'contractNumber', 'insuranceNumber',
+            'companyName', 'isPrimary', 'verificationStatus',
+            'createdAt', 'updatedAt'
+          ])
+          && request.resource.data.userId == ownerUid
+          && request.resource.data.contractNumber
+              == get(/databases/$(database)/documents/users/$(ownerUid)).data.insuranceNumber
+          && request.resource.data.insuranceNumber
+              == get(/databases/$(database)/documents/users/$(ownerUid)).data.insuranceNumber;
+
+      allow create: if isOwner(ownerUid)
+          && profileDoc in ['driver', 'vehicle']
+          && request.resource.data.id is string
+          && request.resource.data.id.size() > 0
+          && request.resource.data.userId == ownerUid
+          && request.resource.data.isPrimary == true;
+
+      allow update: if isOwner(ownerUid)
+          && profileDoc == 'insurance'
+          && changedOnly([
+            'attestationNumber', 'companyName', 'companyCode',
+            'insuredFullName', 'policyHolderName', 'insuredAddress',
+            'contractType', 'policyType', 'usage', 'intermediaryNumber',
+            'classNumber', 'startDate', 'endDate', 'issueDate', 'issueTime',
+            'issuePlace', 'agency', 'assistanceName', 'assistancePhone',
+            'assistanceWhatsapp', 'vehicleMake', 'vehicleModelOrType',
+            'vehicleSerialNumber', 'vehicleRegistration', 'fiscalPower',
+            'engineCapacity', 'remarks', 'documentScanId', 'isPrimary',
+            'updatedAt'
+          ]);
+
+      allow update: if isOwner(ownerUid)
+          && profileDoc in ['driver', 'vehicle']
+          && request.resource.data.id == resource.data.id
+          && request.resource.data.userId == resource.data.userId
+          && request.resource.data.userId == ownerUid;
+
+      // PART 5 CUTOVER: Insurance number writes delegated to approveInsuranceChange callable
+      // allow create: if isAdmin() && profileDoc == 'insurance' ...
+      // allow update: if isAdmin() && profileDoc == 'insurance' ...
+    }
+
+    match /users/{userId}/notifications/{notifId} {
+      allow read: if isOwner(userId);
+
+      allow update: if isOwner(userId)
+          && changedOnly(['read'])
+          && request.resource.data.read == true;
+
+      allow create: if isAuthenticated()
+          && (
+            validPartyBNotification(userId, notifId)
+            || validOwnerReconfirmNotification(userId, notifId)
+          );
+      // PART 5 CUTOVER: Admin decision notifications created by backend callable
+      // || validAdminDecisionNotification(userId, notifId)
+    }
+
     match /approved_constats/{constatId} {
-      allow read: if request.auth != null;
-      allow write: if request.auth != null;
+      allow read: if isAdmin();
+
+      // PART 5 CUTOVER: Admin decisions now handled by trusted backend callable
+      // Client admins can only READ approved_constats
+      // Writes delegated to adminDecision callable
+    }
+
+    match /insurance_users/{insuranceNumber} {
+      allow read: if isAdmin()
+          || (isAuthenticated() && resource.data.uid == request.auth.uid);
+
+      // PART 5 CUTOVER: Insurance mapping management handled by trusted backend
+      // Client admins can only READ insurance_users
+      // Writes delegated to registerUser and approveInsuranceChange callables
+    }
+
+    match /insurance_change_requests/{requestId} {
+      allow create: if isAuthenticated()
+          && request.resource.data.keys().hasAll([
+            'id', 'userId', 'userEmail', 'userFullName',
+            'oldInsuranceNumber', 'requestedInsuranceNumber', 'status',
+            'reason', 'createdAt', 'reviewedAt', 'reviewedBy', 'adminComment'
+          ])
+          && request.resource.data.keys().hasOnly([
+            'id', 'userId', 'userEmail', 'userFullName',
+            'oldInsuranceNumber', 'requestedInsuranceNumber', 'status',
+            'reason', 'createdAt', 'reviewedAt', 'reviewedBy', 'adminComment'
+          ])
+          && request.resource.data.id == requestId
+          && request.resource.data.userId == request.auth.uid
+          && request.resource.data.status == 'pending'
+          && request.resource.data.requestedInsuranceNumber is string
+          && request.resource.data.requestedInsuranceNumber.size() > 0
+          && request.resource.data.reviewedAt == null
+          && request.resource.data.reviewedBy == null
+          && request.resource.data.adminComment == null;
+
+      allow read: if isAdmin()
+          || (isAuthenticated() && resource.data.userId == request.auth.uid);
+
+      // PART 5 CUTOVER: Insurance change review handled by trusted backend callables
+      // Client admins can only READ requests
+      // Writes delegated to approveInsuranceChange and rejectInsuranceChange callables
     }
   }
 }

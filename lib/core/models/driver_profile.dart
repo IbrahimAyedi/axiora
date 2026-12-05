@@ -12,6 +12,9 @@ class DriverProfile {
     required this.createdAt,
     required this.updatedAt,
     this.licenseNumber,
+    this.firstName,
+    this.lastName,
+    this.birthPlace,
     this.nationalId,
     this.dateOfBirth,
     this.licenseIssueDate,
@@ -25,19 +28,22 @@ class DriverProfile {
   final String id;
   final String userId;
   final String fullName;
-    // permis w identity info
+  // permis w identity info
 
   final String? licenseNumber;
+  final String? firstName;
+  final String? lastName;
+  final String? birthPlace;
   final String? nationalId;
   final DateTime? dateOfBirth;
   final DateTime? licenseIssueDate;
   final DateTime? licenseExpiryDate;
   final String? licenseCategory;
-    // scan id mte3 permis
+  // scan id mte3 permis
   final String? driverDocumentScanId;
   final String? phoneNumber;
   final String? address;
-    // true ken howa conducteur principal
+  // true ken howa conducteur principal
   final bool isPrimary;
   final ProfileVerificationStatus verificationStatus;
   final DateTime createdAt;
@@ -48,6 +54,9 @@ class DriverProfile {
     String? userId,
     String? fullName,
     Object? licenseNumber = unset,
+    Object? firstName = unset,
+    Object? lastName = unset,
+    Object? birthPlace = unset,
     Object? nationalId = unset,
     Object? dateOfBirth = unset,
     Object? licenseIssueDate = unset,
@@ -68,6 +77,15 @@ class DriverProfile {
       licenseNumber: identical(licenseNumber, unset)
           ? this.licenseNumber
           : licenseNumber as String?,
+      firstName: identical(firstName, unset)
+          ? this.firstName
+          : firstName as String?,
+      lastName: identical(lastName, unset)
+          ? this.lastName
+          : lastName as String?,
+      birthPlace: identical(birthPlace, unset)
+          ? this.birthPlace
+          : birthPlace as String?,
       nationalId: identical(nationalId, unset)
           ? this.nationalId
           : nationalId as String?,
@@ -96,24 +114,32 @@ class DriverProfile {
       updatedAt: updatedAt ?? this.updatedAt,
     );
   }
+
   // fromJson t7awel data jeya mel Firestore l DriverProfile
   factory DriverProfile.fromJson(Map<String, dynamic> json) {
+    String? text(String key) => switch (json[key]) {
+      final String value => value,
+      _ => null,
+    };
     return DriverProfile(
-      id: json['id'] as String? ?? '',
-      userId: json['userId'] as String? ?? '',
-      fullName: json['fullName'] as String? ?? '',
-      licenseNumber: json['licenseNumber'] as String?,
-      nationalId: json['nationalId'] as String?,
+      id: text('id') ?? '',
+      userId: text('userId') ?? '',
+      fullName: text('fullName') ?? '',
+      licenseNumber: text('licenseNumber'),
+      firstName: text('firstName'),
+      lastName: text('lastName'),
+      birthPlace: text('birthPlace'),
+      nationalId: text('nationalId'),
       dateOfBirth: dateTimeFromJson(json['dateOfBirth']),
       licenseIssueDate: dateTimeFromJson(json['licenseIssueDate']),
       licenseExpiryDate: dateTimeFromJson(json['licenseExpiryDate']),
-      licenseCategory: json['licenseCategory'] as String?,
-      driverDocumentScanId: json['driverDocumentScanId'] as String?,
-      phoneNumber: json['phoneNumber'] as String?,
-      address: json['address'] as String?,
-      isPrimary: json['isPrimary'] as bool? ?? false,
+      licenseCategory: text('licenseCategory'),
+      driverDocumentScanId: text('driverDocumentScanId'),
+      phoneNumber: text('phoneNumber'),
+      address: text('address'),
+      isPrimary: json['isPrimary'] == true,
       verificationStatus: ProfileVerificationStatus.fromValue(
-        json['verificationStatus'] as String?,
+        text('verificationStatus'),
       ),
       createdAt: dateTimeFromJson(json['createdAt']) ?? DateTime.now(),
       updatedAt: dateTimeFromJson(json['updatedAt']) ?? DateTime.now(),
@@ -127,6 +153,9 @@ class DriverProfile {
       'userId': userId,
       'fullName': fullName,
       'licenseNumber': licenseNumber,
+      'firstName': firstName,
+      'lastName': lastName,
+      'birthPlace': birthPlace,
       'nationalId': nationalId,
       'dateOfBirth': dateOfBirth?.toIso8601String(),
       'licenseIssueDate': licenseIssueDate?.toIso8601String(),

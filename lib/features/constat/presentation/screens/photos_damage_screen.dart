@@ -1,19 +1,29 @@
-﻿import 'dart:io';
+import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:image_picker/image_picker.dart';
+import '../../../../core/widgets/axiora_image_picker.dart';
 
 import '../../../../app/router/route_names.dart';
 import '../../../../app/theme/app_colors.dart';
+import '../../../../app/theme/app_tokens.dart';
+import '../../../../core/models/document_scan.dart';
 import '../../../../core/providers/app_session_provider.dart';
+import '../../../../core/services/local_backend.dart';
 import '../../../../core/widgets/app_button.dart';
+import '../../../../core/widgets/app_badge.dart';
 import '../../../../core/widgets/app_page_scaffold.dart';
 import '../../../../core/widgets/app_text_input.dart';
+import '../../../../core/widgets/auth_aware_image.dart';
+import '../../../../core/widgets/axiora_reveal.dart';
+import '../../../../core/widgets/axiora_scan_activity.dart';
+import '../../../../core/widgets/constat_evidence_image.dart';
 import '../../../../core/widgets/section_card.dart';
 import '../../data/models/damage_prediction.dart';
 import '../../data/services/damage_prediction_service.dart';
+import '../widgets/repair_estimate_values.dart';
 
 // screen mte3 photos and damage
 // user ya5ou photos, damage API t7allelhom, w result yetzed lel constat draft
@@ -27,9 +37,11 @@ class PhotosDamageScreen extends ConsumerStatefulWidget {
 class _PhotosDamageScreenState extends ConsumerState<PhotosDamageScreen> {
   // controller mte3 evidence note
   late final TextEditingController _evidenceNoteController;
+  bool _saving = false;
+  var _selectedSlot = _DamagePhotoSlot.frontVehicle;
 
   // image picker bech na5dhou image men camera wala gallery
-  final ImagePicker _imagePicker = ImagePicker();
+  final _imagePicker = AxioraImagePicker();
 
   // state mte3 kol photo slot
   final Map<_DamagePhotoSlot, _DamagePhotoState> _photoStates = {
@@ -42,7 +54,34 @@ class _PhotosDamageScreenState extends ConsumerState<PhotosDamageScreen> {
     super.initState();
 
     // njibou active draft
-    final draft = ref.read(appSessionProvider).activeConstat;
+    final session = ref.read(appSessionProvider);
+    final draft = session.activeConstat;
+    final scans = {
+      for (final scan in session.scans) scan.id: scan,
+      for (final raw in draft?.photoScansSnapshot ?? const [])
+        if (DocumentScan.tryFromJson(raw) case final DocumentScan scan)
+          scan.id: scan,
+    };
+    for (final id in draft?.photoScanIds ?? const <String>[]) {
+      final scan = scans[id];
+      if (scan == null) continue;
+      final path = scan.localFilePath;
+      final prediction = _readSavedPrediction(scan);
+      for (final slot in _DamagePhotoSlot.values) {
+        if (scan.extractedData?['label'] == slot.label) {
+          _photoStates[slot] = _DamagePhotoState(
+            localFile: path == null ? null : File(path),
+            original: scan,
+            prediction: prediction,
+          );
+        }
+      }
+    }
+
+    if (_photoStates[_DamagePhotoSlot.frontVehicle]?.original == null &&
+        _photoStates[_DamagePhotoSlot.damageCloseUp]?.original != null) {
+      _selectedSlot = _DamagePhotoSlot.damageCloseUp;
+    }
 
     // njibou old notes ken mawjoudin
     final existingNote = draft?.notes ?? '';
@@ -53,6 +92,57 @@ class _PhotosDamageScreenState extends ConsumerState<PhotosDamageScreen> {
     );
   }
 
+  DamagePrediction? _readSavedPrediction(DocumentScan scan) {
+    final data = scan.extractedData;
+    if (data == null) return null;
+    final endpoint = Uri.parse(LocalBackendConfig.baseUrl);
+    if (data['prediction'] case final Map legacy) {
+      return DamagePrediction.fromJson(
+        Map<String, dynamic>.from(legacy),
+        endpoint: endpoint,
+      );
+    }
+    if (data['results'] case final List results) {
+      return DamagePrediction.fromJson({
+        'conf': data['confidence'],
+        'damage_detected': data['damageDetected'],
+        'total_detections': data['totalDetections'],
+        'cost_estimation': data['costEstimation'],
+        'results': [
+          for (final result in results.whereType<Map>())
+            {
+              'damage_detected': result['damageDetected'],
+              'detections_count': result['detectionsCount'],
+              'annotated_image_url':
+                  result['annotatedImageUrl'] ?? data['annotatedImageUrl'],
+              'status': result['status'],
+              'severity': result['severity'],
+              'detections': [
+                if (result['detections'] case final List detections)
+                  for (final item in detections.whereType<Map>())
+                    {
+                      'class_id': item['classId'],
+                      'class_name': item['className'],
+                      'confidence': item['confidence'],
+                      'confidence_percent': item['confidencePercent'],
+                      'panel': item['panel'],
+                      'severity': item['severity'],
+                      'review_required': item['reviewRequired'],
+                      if (item['costMin'] != null && item['costMax'] != null)
+                        'cost_information': {
+                          'min': item['costMin'],
+                          'max': item['costMax'],
+                          'complete': item['costComplete'],
+                        },
+                    },
+              ],
+            },
+        ],
+      }, endpoint: endpoint);
+    }
+    return null;
+  }
+
   @override
   void dispose() {
     // nfas5ou controller bech ma ysirch memory leak
@@ -60,13 +150,26 @@ class _PhotosDamageScreenState extends ConsumerState<PhotosDamageScreen> {
     super.dispose();
   }
 
-  // tsajel damage note w temchi lel review step
-  void _continueToReview() {
-    ref
-        .read(appSessionProvider.notifier)
-        .saveDamageDraft(evidenceNote: _evidenceNoteController.text.trim());
-
-    context.push(RouteNames.constatReviewPath);
+  Future<void> _continueToReconstruction() async {
+    final draft = ref.read(appSessionProvider).activeConstat;
+    if (draft == null || _saving) return;
+    setState(() => _saving = true);
+    try {
+      await ref
+          .read(appSessionProvider.notifier)
+          .saveDamageDraft(evidenceNote: _evidenceNoteController.text.trim());
+      if (mounted) context.push(RouteNames.accidentReconstructionPath);
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Impossible d’enregistrer le brouillon. Réessayez.'),
+          ),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _saving = false);
+    }
   }
 
   // ta5tar image w tba3thha lel damage API
@@ -78,17 +181,19 @@ class _PhotosDamageScreenState extends ConsumerState<PhotosDamageScreen> {
     final currentState = _photoStates[slot] ?? const _DamagePhotoState();
 
     // ken deja fama upload/analyse, nوقفou
-    if (currentState.isUploading) return;
+    if (_photoStates.values.any((state) => state.isUploading)) return;
+    final captureSession = ref.read(appSessionProvider);
 
     try {
       // na5dhou image men camera wala gallery
       final pickedFile = await _imagePicker.pickImage(
+        context,
         source: source,
         imageQuality: 90,
       );
 
       // ken user cancel, ma na3mlou chay
-      if (pickedFile == null) return;
+      if (pickedFile == null || !mounted) return;
 
       // n7awlou picked file l File
       final image = File(pickedFile.path);
@@ -110,20 +215,88 @@ class _PhotosDamageScreenState extends ConsumerState<PhotosDamageScreen> {
       // njibou vehicle + constat info bech nba3thom lel API
       final session = ref.read(appSessionProvider);
       final vehicle = session.mainVehicleProfile;
+      final draft = session.activeConstat;
+
+      final snapshot =
+          draft != null &&
+              draft.userId == session.currentUser.id &&
+              session.correctionSessionConstat == null
+          ? draft.vehicleSnapshot
+          : null;
+
+      String? snapshotText(String key) {
+        final value = snapshot?[key];
+        return value is String && value.trim().isNotEmpty ? value.trim() : null;
+      }
+
       final location = session.activeConstat?.accidentLocation;
       final region = location != null && location.isNotEmpty
           ? location.split(' -').first.trim()
           : null;
 
+      const unavailableMessage =
+          'Photo conservée. Le service d’analyse des dommages est indisponible.';
+      final linkAnalysis =
+          LocalBackendConfig.enabled &&
+          LocalBackendConfig.aiEnabled &&
+          session.correctionSessionConstat == null;
+      // Secure the original and linked scan before analysis can fail or the
+      // application can close. YOLO remains optional enrichment.
+      final original = await ref
+          .read(appSessionProvider.notifier)
+          .recordDamagePhotoEvidence(
+            label: slot.label,
+            source: sourceLabel,
+            localFilePath: image.path,
+            annotatedImageUrl: null,
+            damageDetected: false,
+            extractedData:
+                LocalBackendConfig.enabled && !LocalBackendConfig.aiEnabled
+                ? const {'analysisStatus': 'unavailable'}
+                : const {'analysisStatus': 'pending'},
+            scanNote:
+                LocalBackendConfig.enabled && !LocalBackendConfig.aiEnabled
+                ? unavailableMessage
+                : '',
+            evidenceNote: _evidenceNoteController.text.trim(),
+            expectedOwnerUid: captureSession.currentUser.id,
+            expectedConstatId: captureSession.activeConstat?.id,
+            publishOriginal: linkAnalysis,
+          );
+      if (!mounted) return;
+
+      if (LocalBackendConfig.enabled && !LocalBackendConfig.aiEnabled) {
+        setState(() {
+          _photoStates[slot] = (_photoStates[slot] ?? currentState).copyWith(
+            localFile: File(original.localFilePath!),
+            isUploading: false,
+            error: unavailableMessage,
+          );
+        });
+        return;
+      }
+
       // nبعثou image lel damage prediction service m3a vehicle metadata
+      setState(() {
+        _photoStates[slot] = (_photoStates[slot] ?? currentState).copyWith(
+          isAnalyzing: true,
+        );
+      });
       final prediction = await ref
           .read(damagePredictionServiceProvider)
           .predict(
-            image,
-            vehicleMake: vehicle?.brand,
-            vehicleModel: vehicle?.model,
-            vehicleYear: vehicle?.firstRegistrationDate?.year.toString(),
+            File(original.localFilePath!),
+            vehicleMake: snapshot != null
+                ? snapshotText('brand')
+                : vehicle?.brand,
+            vehicleModel: snapshot != null
+                ? snapshotText('model')
+                : vehicle?.model,
+            vehicleVin: snapshotText('vin'),
             region: region,
+            constatId: linkAnalysis ? original.evidence!.constatId : null,
+            scanId: linkAnalysis ? original.id : null,
+            label: slot.label,
           );
       if (!mounted) return;
 
@@ -135,24 +308,30 @@ class _PhotosDamageScreenState extends ConsumerState<PhotosDamageScreen> {
 
       // nsajlou damage photo evidence fi app session
       // hethi tzid scan, upload local photo, w torbtou bel constat
-      ref
+      await ref
           .read(appSessionProvider.notifier)
           .recordDamagePhotoEvidence(
             label: slot.label,
             source: sourceLabel,
-            localFilePath: image.path,
+            localFilePath: original.localFilePath!,
             annotatedImageUrl: prediction.annotatedImageUrl,
             damageDetected: prediction.damageDetected,
             extractedData: prediction.toScanData(),
             scanNote: noteLine,
             evidenceNote: _evidenceNoteController.text.trim(),
             confidenceScore: prediction.bestConfidence,
+            scanId: original.id,
+            expectedOwnerUid: original.userId,
+            expectedConstatId: captureSession.activeConstat?.id,
           );
+
+      if (!mounted) return;
 
       // nupdatew UI b prediction result
       setState(() {
         _photoStates[slot] = (_photoStates[slot] ?? currentState).copyWith(
           prediction: prediction,
+          original: original,
           isUploading: false,
           clearError: true,
         );
@@ -224,137 +403,67 @@ class _PhotosDamageScreenState extends ConsumerState<PhotosDamageScreen> {
 
     return AppPageScaffold(
       title: 'Photos & dégâts',
-      subtitle: 'Analyse IA des dommages',
+      subtitle: LocalBackendConfig.enabled
+          ? 'Preuves photographiques'
+          : 'Analyse IA des dommages',
       currentStep: 6,
-      totalSteps: 8,
+      totalSteps: 9,
       body: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          // hero card mte3 photos/damage
-          Container(
-            padding: const EdgeInsets.all(24),
-            decoration: BoxDecoration(
-              gradient: const LinearGradient(
-                colors: [AppColors.primary, AppColors.trustBlue],
-                begin: Alignment.topLeft,
-                end: Alignment.bottomRight,
-              ),
-              borderRadius: BorderRadius.circular(24),
-              boxShadow: [
-                BoxShadow(
-                  color: AppColors.primary.withValues(alpha: 0.18),
-                  blurRadius: 24,
-                  offset: const Offset(0, 12),
-                ),
-              ],
-            ),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                // icon mte3 photo
-                Container(
-                  width: 48,
-                  height: 48,
-                  decoration: BoxDecoration(
-                    color: Colors.white.withValues(alpha: 0.14),
-                    borderRadius: BorderRadius.circular(14),
-                    border: Border.all(color: AppColors.white20),
-                  ),
-                  child: const Icon(
-                    Icons.auto_awesome_outlined,
-                    color: Colors.white,
-                    size: 26,
-                  ),
-                ),
-                const SizedBox(height: 20),
-
-                Text(
-                  'Photos & dégâts',
-                  style: Theme.of(context).textTheme.headlineSmall?.copyWith(
-                    color: Colors.white,
-                    fontWeight: FontWeight.w800,
-                  ),
-                ),
-                const SizedBox(height: 10),
-
-                Text(
-                  'Ajoutez les preuves visuelles, lancez l’analyse IA et obtenez une estimation indicative avant la vérification.',
-                  style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                    color: AppColors.white70,
-                    height: 1.45,
-                  ),
-                ),
-              ],
-            ),
+          Text(
+            'Prenez une vue du véhicule et un gros plan. '
+            'L’analyse démarre après la sélection de chaque photo.',
+            style: Theme.of(context).textTheme.bodyMedium,
           ),
-          const SizedBox(height: 16),
-
-          // section mte3 damage evidence photos
-          SectionCard(
-            title: 'Preuves photographiques',
-            subtitle:
-                'Prenez ou importez une photo ; l\'analyse démarre dès la sélection.',
-            icon: Icons.add_photo_alternate_outlined,
-            iconColor: AppColors.trustBlue,
-            child: Column(
-              children: [
-                // front vehicle photo card
-                _DamageEvidenceCard(
-                  slot: _DamagePhotoSlot.frontVehicle,
-                  state:
-                      _photoStates[_DamagePhotoSlot.frontVehicle] ??
-                      const _DamagePhotoState(),
-                  onCamera: () => _pickAndAnalyze(
-                    _DamagePhotoSlot.frontVehicle,
-                    ImageSource.camera,
+          const SizedBox(height: AppSpacing.sm),
+          Wrap(
+            spacing: AppSpacing.xs,
+            runSpacing: AppSpacing.xxs,
+            children: [
+              for (final slot in _DamagePhotoSlot.values)
+                ChoiceChip(
+                  avatar: _EvidenceThumbnail(
+                    slot: slot,
+                    state: _photoStates[slot]!,
                   ),
-                  onGallery: () => _pickAndAnalyze(
-                    _DamagePhotoSlot.frontVehicle,
-                    ImageSource.gallery,
-                  ),
+                  label: Text(switch (slot) {
+                    _DamagePhotoSlot.frontVehicle => 'Vue d’ensemble',
+                    _DamagePhotoSlot.damageCloseUp => 'Gros plan',
+                  }),
+                  selected: slot == _selectedSlot,
+                  onSelected: (_) => setState(() => _selectedSlot = slot),
                 ),
-                const SizedBox(height: 12),
-
-                // damage close-up photo card
-                _DamageEvidenceCard(
-                  slot: _DamagePhotoSlot.damageCloseUp,
-                  state:
-                      _photoStates[_DamagePhotoSlot.damageCloseUp] ??
-                      const _DamagePhotoState(),
-                  onCamera: () => _pickAndAnalyze(
-                    _DamagePhotoSlot.damageCloseUp,
-                    ImageSource.camera,
-                  ),
-                  onGallery: () => _pickAndAnalyze(
-                    _DamagePhotoSlot.damageCloseUp,
-                    ImageSource.gallery,
-                  ),
-                ),
-                const SizedBox(height: 12),
-
-                // linked scans count
-                Row(
-                  children: [
-                    const Icon(
-                      Icons.linked_camera_outlined,
-                      size: 18,
-                      color: AppColors.trustBlue,
-                    ),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: Text(
-                        '$linkedCount photo(s) / scan(s) lié(s) au constat',
-                        style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                          color: AppColors.textSecondary,
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-              ],
-            ),
+            ],
           ),
-          const SizedBox(height: 16),
+          const SizedBox(height: AppSpacing.sm),
+          Stack(
+            fit: StackFit.passthrough,
+            children: [
+              for (final slot in _DamagePhotoSlot.values)
+                Offstage(
+                  key: ValueKey(slot),
+                  offstage: slot != _selectedSlot,
+                  child: TickerMode(
+                    enabled: slot == _selectedSlot,
+                    child: _DamageEvidenceCard(
+                      slot: slot,
+                      state: _photoStates[slot]!,
+                      busy: isUploading,
+                      onCamera: () => _pickAndAnalyze(slot, ImageSource.camera),
+                      onGallery: () =>
+                          _pickAndAnalyze(slot, ImageSource.gallery),
+                    ),
+                  ),
+                ),
+            ],
+          ),
+          const SizedBox(height: AppSpacing.xs),
+          Text(
+            '$linkedCount photo(s) / scan(s) lié(s) au constat',
+            style: Theme.of(context).textTheme.bodySmall,
+          ),
+          const SizedBox(height: AppSpacing.lg),
 
           // section mte3 damage note
           SectionCard(
@@ -379,15 +488,19 @@ class _PhotosDamageScreenState extends ConsumerState<PhotosDamageScreen> {
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
                 AppButton(
-                  label: 'Continuer vers la vérification',
+                  label: 'Continuer vers la reconstitution',
                   icon: Icons.arrow_forward_rounded,
-                  onPressed: isUploading ? null : _continueToReview,
+                  onPressed: isUploading || _saving
+                      ? null
+                      : _continueToReconstruction,
                 ),
 
                 if (isUploading) ...[
                   const SizedBox(height: 10),
                   Text(
-                    'Analyse IA en cours, veuillez patienter...',
+                    LocalBackendConfig.enabled
+                        ? 'Enregistrement de la photo en cours…'
+                        : 'Analyse IA en cours, veuillez patienter...',
                     style: Theme.of(context).textTheme.bodySmall?.copyWith(
                       color: AppColors.textSecondary,
                     ),
@@ -400,7 +513,9 @@ class _PhotosDamageScreenState extends ConsumerState<PhotosDamageScreen> {
                   label: 'Retour aux informations assurance',
                   icon: Icons.arrow_back_rounded,
                   variant: AppButtonVariant.secondary,
-                  onPressed: () => context.push(RouteNames.insuranceInfoPath),
+                  onPressed: () => context.canPop()
+                      ? context.pop()
+                      : context.go(RouteNames.insuranceInfoPath),
                 ),
               ],
             ),
@@ -445,14 +560,17 @@ extension _DamagePhotoSlotDetails on _DamagePhotoSlot {
 class _DamagePhotoState {
   const _DamagePhotoState({
     this.localFile,
+    this.original,
     this.source,
     this.prediction,
     this.isUploading = false,
+    this.isAnalyzing = false,
     this.error,
   });
 
   // local image file selected
   final File? localFile;
+  final DocumentScan? original;
 
   // source: camera wala gallery
   final String? source;
@@ -462,6 +580,7 @@ class _DamagePhotoState {
 
   // true waqt analyzing/uploading
   final bool isUploading;
+  final bool isAnalyzing;
 
   // error message ken fama problem
   final String? error;
@@ -469,19 +588,56 @@ class _DamagePhotoState {
   // copyWith ta3mel state jdida m3a update mou3ayen
   _DamagePhotoState copyWith({
     File? localFile,
+    DocumentScan? original,
     String? source,
     DamagePrediction? prediction,
     bool? isUploading,
+    bool? isAnalyzing,
     String? error,
     bool clearPrediction = false,
     bool clearError = false,
   }) {
     return _DamagePhotoState(
       localFile: localFile ?? this.localFile,
+      original: original ?? this.original,
       source: source ?? this.source,
       prediction: clearPrediction ? null : prediction ?? this.prediction,
       isUploading: isUploading ?? this.isUploading,
+      isAnalyzing: isUploading == false
+          ? false
+          : isAnalyzing ?? this.isAnalyzing,
       error: clearError ? null : error ?? this.error,
+    );
+  }
+}
+
+class _EvidenceThumbnail extends StatelessWidget {
+  const _EvidenceThumbnail({required this.slot, required this.state});
+
+  final _DamagePhotoSlot slot;
+  final _DamagePhotoState state;
+
+  @override
+  Widget build(BuildContext context) {
+    final file = state.localFile;
+    if (file == null) {
+      return Icon(
+        state.original == null ? slot.icon : Icons.photo_outlined,
+        size: 20,
+      );
+    }
+
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(AppSpacing.xxs),
+      child: Image.file(
+        file,
+        cacheWidth: 64,
+        width: 24,
+        height: 24,
+        fit: BoxFit.cover,
+        excludeFromSemantics: true,
+        errorBuilder: (_, _, _) => Icon(slot.icon, size: 20),
+      ),
     );
   }
 }
@@ -491,6 +647,7 @@ class _DamageEvidenceCard extends StatelessWidget {
   const _DamageEvidenceCard({
     required this.slot,
     required this.state,
+    required this.busy,
     required this.onCamera,
     required this.onGallery,
   });
@@ -500,6 +657,7 @@ class _DamageEvidenceCard extends StatelessWidget {
 
   // state mte3 slot
   final _DamagePhotoState state;
+  final bool busy;
 
   // action camera
   final VoidCallback onCamera;
@@ -572,20 +730,21 @@ class _DamageEvidenceCard extends StatelessWidget {
                   ],
                 ),
               ),
-
-              // status pill
-              _DamageStatusPill(state: state),
             ],
           ),
           const SizedBox(height: 12),
 
-          // image preview: local wala annotated image
-          _DamageImagePreview(state: state, slot: slot),
+          Align(
+            alignment: AlignmentDirectional.centerStart,
+            child: _DamageStatusPill(state: state),
+          ),
+          const SizedBox(height: AppSpacing.xs),
+          _DamageImagePreview(key: ValueKey(slot), state: state, slot: slot),
           const SizedBox(height: 12),
 
           // camera/upload buttons
           _DamagePhotoActions(
-            isUploading: state.isUploading,
+            isUploading: busy,
             onCamera: onCamera,
             onGallery: onGallery,
           ),
@@ -593,7 +752,7 @@ class _DamageEvidenceCard extends StatelessWidget {
           // prediction summary ken mawjoud
           if (prediction != null) ...[
             const SizedBox(height: 12),
-            _DamageResultSummary(prediction: prediction),
+            AxioraReveal(child: _DamageResultSummary(prediction: prediction)),
             if (prediction.costEstimation?.hasEstimation == true) ...[
               const SizedBox(height: 8),
               _CostEstimationCard(estimation: prediction.costEstimation!),
@@ -671,8 +830,12 @@ class _DamagePhotoActions extends StatelessWidget {
 }
 
 // preview mte3 selected image wala annotated image
-class _DamageImagePreview extends StatelessWidget {
-  const _DamageImagePreview({required this.state, required this.slot});
+class _DamageImagePreview extends StatefulWidget {
+  const _DamageImagePreview({
+    super.key,
+    required this.state,
+    required this.slot,
+  });
 
   // state mte3 photo
   final _DamagePhotoState state;
@@ -681,62 +844,116 @@ class _DamageImagePreview extends StatelessWidget {
   final _DamagePhotoSlot slot;
 
   @override
+  State<_DamageImagePreview> createState() => _DamageImagePreviewState();
+}
+
+class _DamageImagePreviewState extends State<_DamageImagePreview> {
+  bool _annotated = true;
+  _DamagePhotoState get photoState => widget.state;
+
+  Widget _photo() {
+    final annotation = photoState.prediction?.annotatedImageUrl;
+    final local = photoState.localFile;
+    final original = photoState.original;
+    if (_annotated && annotation != null) {
+      return AuthAwareImage(
+        url: annotation,
+        fit: BoxFit.contain,
+        loadingBuilder: (context, child) =>
+            _ImageLoadingPlaceholder(localFile: local),
+        errorBuilder: (context, error, stackTrace) => _ImageFallback(
+          localFile: local,
+          message: 'Résultat annoté indisponible',
+        ),
+      );
+    }
+    if (local != null) return Image.file(local, fit: BoxFit.contain);
+    if (original != null) {
+      return ConstatEvidenceImage(scan: original, fit: BoxFit.contain);
+    }
+    return _EmptyDamagePhoto(slot: widget.slot);
+  }
+
+  void _expand(BuildContext context) {
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (context) => Scaffold(
+          backgroundColor: AppColors.deepNavy,
+          appBar: AppBar(
+            title: Text(widget.slot.label),
+            foregroundColor: AppColors.darkTextPrimary,
+            backgroundColor: AppColors.deepNavy,
+          ),
+          body: SafeArea(
+            child: InteractiveViewer(
+              maxScale: 4,
+              child: SizedBox.expand(child: _photo()),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  @override
   Widget build(BuildContext context) {
-    // annotated image URL jeya mel API
-    final annotatedUrl = state.prediction?.annotatedImageUrl;
-
+    final hasOriginal =
+        photoState.localFile != null || photoState.original != null;
+    final hasAnnotations = photoState.prediction?.annotatedImageUrl != null;
+    final canExpand = hasOriginal || hasAnnotations;
     return ClipRRect(
-      borderRadius: BorderRadius.circular(16),
-      child: SizedBox(
-        height: 220,
-        child: Stack(
-          fit: StackFit.expand,
-          children: [
-            // ken fama annotated URL, nwarriw result image men network
-            if (annotatedUrl != null)
-              Image.network(
-                annotatedUrl,
-                fit: BoxFit.cover,
-                loadingBuilder: (context, child, loadingProgress) {
-                  if (loadingProgress == null) return child;
-                  return _ImageLoadingPlaceholder(localFile: state.localFile);
-                },
-                errorBuilder: (context, error, stackTrace) {
-                  return _ImageFallback(
-                    localFile: state.localFile,
-                    message: 'Résultat annoté indisponible',
-                  );
-                },
-              )
-
-            // ken fama local image bark, nwarriwha
-            else if (state.localFile != null)
-              Image.file(state.localFile!, fit: BoxFit.cover)
-
-            // sinon placeholder
-            else
-              _EmptyDamagePhoto(slot: slot),
-
-            // overlay waqt analyzing
-            if (state.isUploading)
-              Container(
-                color: Colors.black.withValues(alpha: 0.48),
-                child: const Column(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  children: [
-                    CircularProgressIndicator(color: Colors.white),
-                    SizedBox(height: 14),
-                    Text(
-                      'Analyse IA en cours...',
-                      style: TextStyle(
-                        color: Colors.white,
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
-                  ],
+      borderRadius: BorderRadius.circular(AppRadius.card),
+      child: ColoredBox(
+        color: AppColors.deepNavy,
+        child: SizedBox(
+          height: 256,
+          child: Stack(
+            fit: StackFit.expand,
+            children: [
+              _photo(),
+              if (photoState.isAnalyzing)
+                const ColoredBox(
+                  color: Color(0xA6080F20),
+                  child: AxioraScanActivity(
+                    icon: Icons.directions_car_outlined,
+                    label: 'Analyse IA en cours…',
+                  ),
+                )
+              else if (photoState.isUploading)
+                const PositionedDirectional(
+                  start: AppSpacing.sm,
+                  bottom: AppSpacing.sm,
+                  child: AppBadge(
+                    label: 'Enregistrement de la photo…',
+                    icon: Icons.sync,
+                  ),
+                )
+              else if (canExpand)
+                PositionedDirectional(
+                  end: AppSpacing.xs,
+                  bottom: AppSpacing.xs,
+                  child: IconButton.filledTonal(
+                    tooltip: 'Afficher la photo en plein écran',
+                    onPressed: () => _expand(context),
+                    icon: const Icon(Icons.fullscreen_rounded),
+                  ),
                 ),
-              ),
-          ],
+              if (!photoState.isUploading && hasOriginal && hasAnnotations)
+                PositionedDirectional(
+                  end: AppSpacing.xs,
+                  top: AppSpacing.xs,
+                  child: IconButton.filledTonal(
+                    tooltip: _annotated
+                        ? 'Voir la photo originale'
+                        : 'Voir la photo annotée',
+                    icon: Icon(
+                      _annotated ? Icons.photo_outlined : Icons.layers_outlined,
+                    ),
+                    onPressed: () => setState(() => _annotated = !_annotated),
+                  ),
+                ),
+            ],
+          ),
         ),
       ),
     );
@@ -757,7 +974,7 @@ class _ImageLoadingPlaceholder extends StatelessWidget {
       return Stack(
         fit: StackFit.expand,
         children: [
-          Image.file(localFile!, fit: BoxFit.cover),
+          Image.file(localFile!, fit: BoxFit.contain),
           Container(
             color: Colors.white.withValues(alpha: 0.60),
             child: const Center(child: CircularProgressIndicator()),
@@ -788,7 +1005,7 @@ class _ImageFallback extends StatelessWidget {
       children: [
         // nwarriw local image ken mawjoud
         if (localFile != null)
-          Image.file(localFile!, fit: BoxFit.cover)
+          Image.file(localFile!, fit: BoxFit.contain)
         else
           Container(color: AppColors.background),
 
@@ -815,48 +1032,28 @@ class _ImageFallback extends StatelessWidget {
 class _EmptyDamagePhoto extends StatelessWidget {
   const _EmptyDamagePhoto({required this.slot});
 
-  // slot mte3 photo
   final _DamagePhotoSlot slot;
 
   @override
   Widget build(BuildContext context) {
-    return Container(
-      decoration: BoxDecoration(
-        color: AppColors.background,
-        border: Border.all(color: AppColors.border),
-      ),
-      child: Column(
-        mainAxisAlignment: MainAxisAlignment.center,
-        children: [
-          // slot icon
-          Container(
-            width: 58,
-            height: 58,
-            decoration: BoxDecoration(
-              color: AppColors.primaryLight,
-              borderRadius: BorderRadius.circular(18),
+    final text = Theme.of(context).textTheme;
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.all(AppSpacing.gutter),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(slot.icon, size: 34, color: AppColors.aiCyan),
+            const SizedBox(height: AppSpacing.sm),
+            Text(
+              'Aucune photo',
+              textAlign: TextAlign.center,
+              style: text.titleMedium?.copyWith(
+                color: AppColors.darkTextPrimary,
+              ),
             ),
-            child: Icon(slot.icon, size: 30, color: AppColors.trustBlue),
-          ),
-          const SizedBox(height: 14),
-
-          Text(
-            'Ajoutez des photos des dégâts',
-            style: Theme.of(context).textTheme.titleSmall?.copyWith(
-              color: AppColors.textPrimary,
-              fontWeight: FontWeight.w800,
-            ),
-          ),
-          const SizedBox(height: 6),
-
-          Text(
-            'Prenez une photo ou importez depuis la galerie.',
-            style: Theme.of(context).textTheme.bodySmall?.copyWith(
-              color: AppColors.textSecondary,
-            ),
-            textAlign: TextAlign.center,
-          ),
-        ],
+          ],
+        ),
       ),
     );
   }
@@ -871,30 +1068,30 @@ class _DamageStatusPill extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    // label w color حسب state
-    final (label, color) = _status;
-
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-      decoration: BoxDecoration(
-        color: color.withValues(alpha: 0.12),
-        borderRadius: BorderRadius.circular(999),
-        border: Border.all(color: color.withValues(alpha: 0.30)),
+    final (label, icon, color) = switch (state) {
+      _DamagePhotoState(isUploading: true) => (
+        'Analyse en cours',
+        Icons.hourglass_top,
+        AppColors.trustBlue,
       ),
-      child: Text(
-        label,
-        style: Theme.of(context).textTheme.labelSmall?.copyWith(color: color),
+      _DamagePhotoState(error: final String _) => (
+        'Erreur',
+        Icons.error_outline,
+        AppColors.error,
       ),
+      _DamagePhotoState(prediction: null) => (
+        'Non analysé',
+        Icons.photo_outlined,
+        AppColors.textMuted,
+      ),
+      _ => ('Analyse terminée', Icons.check_circle_outline, AppColors.success),
+    };
+    return AppBadge(
+      label: label,
+      icon: icon,
+      backgroundColor: color.withValues(alpha: .10),
+      foregroundColor: color,
     );
-  }
-
-  // t7دد status label w color
-  (String, Color) get _status {
-    if (state.isUploading) return ('Analyse en cours', AppColors.trustBlue);
-    if (state.error != null) return ('Erreur', AppColors.error);
-    final prediction = state.prediction;
-    if (prediction == null) return ('Non analysé', AppColors.textSecondary);
-    return ('Analyse terminée', AppColors.success);
   }
 }
 
@@ -963,12 +1160,6 @@ class _DamageResultSummary extends StatelessWidget {
                   ],
                 ),
               ),
-              _SoftChip(
-                label: 'Analyse terminée',
-                color: prediction.damageDetected
-                    ? AppColors.warning
-                    : AppColors.success,
-              ),
             ],
           ),
           const SizedBox(height: 12),
@@ -980,7 +1171,7 @@ class _DamageResultSummary extends StatelessWidget {
             ),
           ),
 
-          if (prediction.bestConfidence != null) ...[
+          if (prediction.bestConfidencePercent != null) ...[
             const SizedBox(height: 12),
             Wrap(
               spacing: 8,
@@ -988,7 +1179,7 @@ class _DamageResultSummary extends StatelessWidget {
               children: [
                 _SoftChip(
                   label:
-                      'Confiance ${prediction.bestConfidence!.toStringAsFixed(1)}%',
+                      'Confiance ${prediction.bestConfidencePercent!.toStringAsFixed(1)}%',
                   color: AppColors.trustBlue,
                 ),
                 _SoftChip(
@@ -1050,10 +1241,13 @@ class _SoftChip extends StatelessWidget {
 }
 
 String _severityLabel(DamagePrediction prediction) {
-  final confidence = prediction.bestConfidence ?? prediction.confidence;
-  if (prediction.totalDetections >= 3 || confidence >= 85) return 'élevée';
-  if (prediction.totalDetections >= 2 || confidence >= 60) return 'moyenne';
-  return 'faible';
+  if (prediction.severity != null) return prediction.severity!;
+  return switch (prediction.costEstimation?.recommendedLevel) {
+    'haut' => 'élevée',
+    'moyenne' => 'moyenne',
+    'bas' => 'faible',
+    _ => 'non déterminée',
+  };
 }
 
 Color _severityColor(DamagePrediction prediction) {
@@ -1081,7 +1275,11 @@ class _DetectionChip extends StatelessWidget {
         border: Border.all(color: AppColors.warning.withValues(alpha: 0.26)),
       ),
       child: Text(
-        '${detection.displayName} · ${detection.confidencePercent.toStringAsFixed(1)}%',
+        '${detection.panel != null ? '${detection.panelDisplayName} — ' : ''}'
+        '${detection.displayName} · ${detection.confidencePercent.toStringAsFixed(1)}%'
+        '${detection.severity != null ? ' — ${detection.severity}' : ''}'
+        '${detection.costMin != null && detection.costMax != null ? '\nPanneau : ${detection.costMin!.toStringAsFixed(0)}–${detection.costMax!.toStringAsFixed(0)} TND (indicatif${detection.costComplete ? '' : ', incomplet'})' : ''}'
+        '${detection.reviewRequired ? '\nÀ vérifier' : ''}',
         style: Theme.of(context).textTheme.labelSmall?.copyWith(
           color: AppColors.primary,
           fontWeight: FontWeight.w800,
@@ -1189,36 +1387,15 @@ class _CostEstimationCard extends StatelessWidget {
             ],
           ),
 
-          // recommended total + level
-          if (estimation.recommendedTotal != null) ...[
+          if (repairEstimateValues(estimation).isNotEmpty) ...[
             const SizedBox(height: 12),
-            Text(
-              '${estimation.recommendedTotal!.toStringAsFixed(0)} TND',
-              style: theme.textTheme.headlineSmall?.copyWith(
-                color: AppColors.success,
-                fontWeight: FontWeight.w900,
-              ),
-            ),
-            if (estimation.recommendedLevel != null) ...[
-              const SizedBox(height: 8),
-              _SoftChip(
-                label: 'Niveau ${estimation.recommendedLevel!}',
-                color: AppColors.success,
-              ),
-            ],
-          ],
-
-          if (estimation.options.isNotEmpty) ...[
-            const SizedBox(height: 12),
-            Wrap(
-              spacing: 8,
-              runSpacing: 8,
-              children: estimation.options.entries.map((entry) {
-                return _CostOptionChip(
-                  label: _capitalizeFirst(entry.key),
-                  value: '${entry.value.toStringAsFixed(0)} TND',
-                );
-              }).toList(),
+            RepairEstimateValues(
+              estimation: estimation,
+              backgroundColor: AppColors.background,
+              borderColor: AppColors.border,
+              labelColor: AppColors.textSecondary,
+              valueColor: AppColors.primary,
+              borderRadius: 10,
             ),
           ],
 
@@ -1290,50 +1467,4 @@ class _CostEstimationCard extends StatelessWidget {
       ),
     );
   }
-}
-
-class _CostOptionChip extends StatelessWidget {
-  const _CostOptionChip({required this.label, required this.value});
-
-  final String label;
-  final String value;
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-      decoration: BoxDecoration(
-        color: AppColors.background,
-        borderRadius: BorderRadius.circular(10),
-        border: Border.all(color: AppColors.border),
-      ),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text(
-            label,
-            style: theme.textTheme.labelSmall?.copyWith(
-              color: AppColors.textSecondary,
-            ),
-          ),
-          const SizedBox(height: 2),
-          Text(
-            value,
-            style: theme.textTheme.labelMedium?.copyWith(
-              color: AppColors.primary,
-              fontWeight: FontWeight.w800,
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-String _capitalizeFirst(String value) {
-  if (value.isEmpty) return value;
-  return '${value[0].toUpperCase()}${value.substring(1)}';
 }

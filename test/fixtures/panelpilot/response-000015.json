@@ -1,0 +1,341 @@
+{
+  "conf": 0.25,
+  "cost_estimate": {
+    "complete": true,
+    "currency": "TND",
+    "estimations": [
+      {
+        "action": "repair",
+        "complete": true,
+        "damage_item_ids": [
+          "damage-0"
+        ],
+        "damage_types": [
+          "scratch"
+        ],
+        "data_source": "prototype_repair_rules",
+        "max": 570,
+        "min": 200,
+        "options": {
+          "bas": {
+            "labor": 80,
+            "paint": 120,
+            "parts": 0,
+            "total": 200
+          },
+          "haut": {
+            "labor": 220,
+            "paint": 350,
+            "parts": 0,
+            "total": 570
+          },
+          "moyenne": {
+            "labor": 140,
+            "paint": 220,
+            "parts": 0,
+            "total": 360
+          }
+        },
+        "panel": "unassigned",
+        "panel_id": null,
+        "price_provenance": [],
+        "recommended": {
+          "labor": 80,
+          "paint": 120,
+          "parts": 0,
+          "total": 200
+        },
+        "recommended_level": "bas",
+        "severity": "faible",
+        "warnings": [
+          "Panel unassigned; provisional repair scope requires manual inspection.",
+          "Model finding/association requires human review."
+        ]
+      }
+    ],
+    "indicative": true,
+    "max": 570,
+    "min": 200,
+    "pricing_basis": "Preserved AXIORA manual prototype prices and labor/paint rules; no live market quote.",
+    "recommended_total": 200,
+    "region": "Tunis",
+    "vehicle": {
+      "make": "Peugeot",
+      "model": "208",
+      "year": "Any"
+    },
+    "warning": "Estimation indicative de prototype, non contractuelle. Validation par un professionnel requise. Les montants incomplets excluent les pièces sans prix."
+  },
+  "damage_detected": true,
+  "detected_images_count": 1,
+  "estimated_cost": 200,
+  "images_count": 1,
+  "imgsz": 640,
+  "iou": 0.7,
+  "ok": true,
+  "pipeline": "PanelPilot",
+  "request_id": "9ff4da1d0aa141ce9cac32a24a103c52",
+  "results": [
+    {
+      "annotated_image": "001_upload_detected.jpg",
+      "annotated_image_url": "/api/results/9ff4da1d0aa141ce9cac32a24a103c52/001_upload_detected.jpg",
+      "best_confidence_by_class": {
+        "scratch": 0.8029
+      },
+      "classes_count": {
+        "scratch": 1
+      },
+      "cost_estimate": {
+        "complete": true,
+        "currency": "TND",
+        "estimations": [
+          {
+            "action": "repair",
+            "complete": true,
+            "damage_item_ids": [
+              "damage-0"
+            ],
+            "damage_types": [
+              "scratch"
+            ],
+            "data_source": "prototype_repair_rules",
+            "max": 570,
+            "min": 200,
+            "options": {
+              "bas": {
+                "labor": 80,
+                "paint": 120,
+                "parts": 0,
+                "total": 200
+              },
+              "haut": {
+                "labor": 220,
+                "paint": 350,
+                "parts": 0,
+                "total": 570
+              },
+              "moyenne": {
+                "labor": 140,
+                "paint": 220,
+                "parts": 0,
+                "total": 360
+              }
+            },
+            "panel": "unassigned",
+            "panel_id": null,
+            "price_provenance": [],
+            "recommended": {
+              "labor": 80,
+              "paint": 120,
+              "parts": 0,
+              "total": 200
+            },
+            "recommended_level": "bas",
+            "severity": "faible",
+            "warnings": [
+              "Panel unassigned; provisional repair scope requires manual inspection.",
+              "Model finding/association requires human review."
+            ]
+          }
+        ],
+        "indicative": true,
+        "max": 570,
+        "min": 200,
+        "pricing_basis": "Preserved AXIORA manual prototype prices and labor/paint rules; no live market quote.",
+        "recommended_total": 200,
+        "region": "Tunis",
+        "vehicle": {
+          "make": "Peugeot",
+          "model": "208",
+          "year": "Any"
+        },
+        "warning": "Estimation indicative de prototype, non contractuelle. Validation par un professionnel requise. Les montants incomplets excluent les pièces sans prix."
+      },
+      "cost_estimation": {
+        "complete": true,
+        "currency": "TND",
+        "estimations": [
+          {
+            "action": "repair",
+            "complete": true,
+            "damage_item_ids": [
+              "damage-0"
+            ],
+            "damage_types": [
+              "scratch"
+            ],
+            "data_source": "prototype_repair_rules",
+            "max": 570,
+            "min": 200,
+            "options": {
+              "bas": {
+                "labor": 80,
+                "paint": 120,
+                "parts": 0,
+                "total": 200
+              },
+              "haut": {
+                "labor": 220,
+                "paint": 350,
+                "parts": 0,
+                "total": 570
+              },
+              "moyenne": {
+                "labor": 140,
+                "paint": 220,
+                "parts": 0,
+                "total": 360
+              }
+            },
+            "panel": "unassigned",
+            "panel_id": null,
+            "price_provenance": [],
+            "recommended": {
+              "labor": 80,
+              "paint": 120,
+              "parts": 0,
+              "total": 200
+            },
+            "recommended_level": "bas",
+            "severity": "faible",
+            "warnings": [
+              "Panel unassigned; provisional repair scope requires manual inspection.",
+              "Model finding/association requires human review."
+            ]
+          }
+        ],
+        "indicative": true,
+        "max": 570,
+        "min": 200,
+        "pricing_basis": "Preserved AXIORA manual prototype prices and labor/paint rules; no live market quote.",
+        "recommended_total": 200,
+        "region": "Tunis",
+        "vehicle": {
+          "make": "Peugeot",
+          "model": "208",
+          "year": "Any"
+        },
+        "warning": "Estimation indicative de prototype, non contractuelle. Validation par un professionnel requise. Les montants incomplets excluent les pièces sans prix."
+      },
+      "damage_detected": true,
+      "damage_items": [
+        {
+          "also_touches": [],
+          "association_method": "insufficient_overlap",
+          "box": {
+            "height": 142,
+            "width": 415,
+            "x1": 313,
+            "x2": 728,
+            "y1": 469,
+            "y2": 611
+          },
+          "class_id": 1,
+          "class_name": "scratch",
+          "confidence": 0.8029,
+          "confidence_percent": 80.29,
+          "cost_information": {
+            "action": "repair",
+            "complete": true,
+            "max": 570,
+            "min": 200,
+            "shared_panel_scope": true
+          },
+          "cost_scope_id": "unassigned-damage-0",
+          "grouped_detection_count": 1,
+          "id": "damage-0",
+          "model_class_name": "scratch",
+          "panel": "unassigned",
+          "panel_area_ratio": null,
+          "panel_confidence": null,
+          "panel_id": null,
+          "panel_overlap": 0.0914,
+          "review_required": true,
+          "severity": "faible",
+          "severity_reasons": [
+            "damage_type:scratch"
+          ]
+        }
+      ],
+      "detections": [
+        {
+          "also_touches": [],
+          "association_method": "insufficient_overlap",
+          "box": {
+            "height": 142,
+            "width": 415,
+            "x1": 313,
+            "x2": 728,
+            "y1": 469,
+            "y2": 611
+          },
+          "class_id": 1,
+          "class_name": "scratch",
+          "confidence": 0.8029,
+          "confidence_percent": 80.29,
+          "cost_information": {
+            "action": "repair",
+            "complete": true,
+            "max": 570,
+            "min": 200,
+            "shared_panel_scope": true
+          },
+          "cost_scope_id": "unassigned-damage-0",
+          "grouped_detection_count": 1,
+          "id": "damage-0",
+          "model_class_name": "scratch",
+          "panel": "unassigned",
+          "panel_area_ratio": null,
+          "panel_confidence": null,
+          "panel_id": null,
+          "panel_overlap": 0.0914,
+          "review_required": true,
+          "severity": "faible",
+          "severity_reasons": [
+            "damage_type:scratch"
+          ]
+        }
+      ],
+      "detections_count": 1,
+      "estimated_cost": 200,
+      "image_shape": {
+        "height": 667,
+        "width": 1000
+      },
+      "original_image": "001_upload.jpg",
+      "parts": [
+        {
+          "area": 97278,
+          "class_id": 19,
+          "confidence": 0.5002,
+          "id": "panel-0",
+          "model_class_name": "Mirror",
+          "name": "mirror"
+        },
+        {
+          "area": 181656,
+          "class_id": 4,
+          "confidence": 0.2637,
+          "id": "panel-1",
+          "model_class_name": "Front-door",
+          "name": "front_door"
+        }
+      ],
+      "pipeline": "PanelPilot",
+      "processing_ms": {
+        "total": 777.03
+      },
+      "raw_detections_count": 1,
+      "review_required": true,
+      "severity": "faible",
+      "severity_reasons": [
+        "highest_grouped_finding"
+      ],
+      "severity_version": 2,
+      "status": "damage detected"
+    }
+  ],
+  "severity": "faible",
+  "success": true,
+  "total_detections": 1
+}
