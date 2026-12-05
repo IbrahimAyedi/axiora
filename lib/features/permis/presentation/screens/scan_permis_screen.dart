@@ -1,22 +1,30 @@
+import '../../../../core/widgets/document_vision_consent.dart';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+
+import '../../../../app/theme/app_tokens.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:image_picker/image_picker.dart';
+import '../../../../core/widgets/axiora_image_picker.dart';
 
 import '../../../../app/router/route_names.dart';
 import '../../../../app/theme/app_colors.dart';
 import '../../../../core/providers/app_session_provider.dart';
-import '../../../../core/providers/ocr_provider.dart';
-import '../../../../core/services/ocr_text_cleaner.dart';
+import '../../../../core/services/document_scan_request_guard.dart';
+import '../../../../core/services/document_ai_service.dart';
+import '../../../../core/services/image_quality_service.dart';
 import '../../../../core/widgets/app_button.dart';
 import '../../../../core/widgets/app_page_scaffold.dart';
+import '../../../../core/widgets/document_scan_guide_overlay.dart';
+import '../../../../core/widgets/document_scan_processing_indicator.dart';
+import '../../../../core/providers/ocr_provider.dart';
 import '../../../../core/widgets/section_card.dart';
 
 /// Scan screen for the driver license (permis de conduire).
-/// Mirrors the carte grise scan flow: camera/gallery → ML Kit OCR →
-/// OcrTextCleaner → parseDriverLicense → completePermisScan → result screen.
+/// Mirrors the carte grise scan flow: camera/gallery → quality check →
+/// Reconnaissance sur l’appareil puis vérification du résultat.
 class ScanPermisScreen extends ConsumerStatefulWidget {
   const ScanPermisScreen({super.key});
 
@@ -25,65 +33,34 @@ class ScanPermisScreen extends ConsumerStatefulWidget {
 }
 
 class _ScanPermisScreenState extends ConsumerState<ScanPermisScreen> {
-  final ImagePicker _imagePicker = ImagePicker();
+  final _imagePicker = AxioraImagePicker();
 
   File? _selectedImage;
   String _selectedSource = 'camera';
-  bool _isProcessing = false;
+  final DocumentScanRequestGuard _requestGuard = DocumentScanRequestGuard();
+  bool _isValidating = false;
   String? _error;
 
   @override
   Widget build(BuildContext context) {
     return AppPageScaffold(
-      title: 'Scan permis de conduire',
-      subtitle: 'Driver license OCR auto-fill',
+      premium: true,
+      title: 'Scanner le permis de conduire',
+      subtitle: 'Préremplissage par lecture du permis',
       body: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          // Image preview zone
-          Container(
-            height: 240,
-            decoration: BoxDecoration(
-              color: AppColors.surface,
-              border: Border.all(color: AppColors.border),
-              borderRadius: BorderRadius.circular(24),
-            ),
-            child: _selectedImage != null
-                ? ClipRRect(
-                    borderRadius: BorderRadius.circular(24),
-                    child: Image.file(
-                      _selectedImage!,
-                      fit: BoxFit.cover,
-                      width: double.infinity,
-                      height: double.infinity,
-                    ),
-                  )
-                : const Column(
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    children: [
-                      Icon(
-                        Icons.credit_card_outlined,
-                        size: 52,
-                        color: AppColors.primary,
-                      ),
-                      SizedBox(height: 12),
-                      Text('Aucune image selectionnee'),
-                      SizedBox(height: 8),
-                      Text(
-                        'Placez le document dans le cadre.',
-                        textAlign: TextAlign.center,
-                      ),
-                    ],
-                  ),
-          ),
-          const SizedBox(height: 16),
-
-          const SectionCard(
-            icon: Icons.crop_free_outlined,
-            title: 'Instruction',
-            subtitle: 'Placez le document dans le cadre.',
-            child: Text(
-              'Utilisez une photo nette, bien eclairee et sans reflet.',
+          // Image preview / guide overlay / validating indicator
+          ClipRRect(
+            borderRadius: BorderRadius.circular(24),
+            child: Container(
+              height: 240,
+              decoration: BoxDecoration(
+                color: AppColors.deepNavy,
+                border: Border.all(color: AppColors.darkBorder),
+                borderRadius: BorderRadius.circular(24),
+              ),
+              child: _buildPreviewArea(),
             ),
           ),
           const SizedBox(height: 16),
@@ -93,9 +70,11 @@ class _ScanPermisScreenState extends ConsumerState<ScanPermisScreen> {
             children: [
               Expanded(
                 child: AppButton(
-                  label: 'Camera',
+                  label: 'Caméra',
                   icon: Icons.camera_alt_outlined,
-                  onPressed: _isProcessing ? null : () => _pickImage(true),
+                  onPressed: _requestGuard.isProcessing || _isValidating
+                      ? null
+                      : () => _pickImage(true),
                 ),
               ),
               const SizedBox(width: 12),
@@ -104,7 +83,9 @@ class _ScanPermisScreenState extends ConsumerState<ScanPermisScreen> {
                   label: 'Galerie',
                   variant: AppButtonVariant.secondary,
                   icon: Icons.photo_library_outlined,
-                  onPressed: _isProcessing ? null : () => _pickImage(false),
+                  onPressed: _requestGuard.isProcessing || _isValidating
+                      ? null
+                      : () => _pickImage(false),
                 ),
               ),
             ],
@@ -119,54 +100,60 @@ class _ScanPermisScreenState extends ConsumerState<ScanPermisScreen> {
           ],
           const SizedBox(height: 16),
 
-          // Guidance on expected fields
           const SectionCard(
-            title: 'Fields to be extracted',
+            title: 'Champs extraits',
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text('Full name'),
+                Text('Nom et prénom'),
                 SizedBox(height: 6),
-                Text('License number'),
+                Text('Numéro de permis'),
                 SizedBox(height: 6),
-                Text('National ID (CIN)'),
+                Text('CIN'),
                 SizedBox(height: 6),
-                Text('Date of birth'),
+                Text('Date et lieu de naissance'),
                 SizedBox(height: 6),
-                Text('License category'),
+                Text('Dates de délivrance et d’expiration'),
+                SizedBox(height: 6),
+                Text('Catégories de permis'),
               ],
             ),
           ),
 
-          // Photo tips
           const SizedBox(height: 12),
           const SectionCard(
-            title: 'Tips for best results',
+            title: 'Conseils pour un bon résultat',
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                _TipRow(Icons.wb_sunny_outlined, 'Good lighting — no shadows'),
+                _TipRow(
+                  Icons.wb_sunny_outlined,
+                  'Bonne lumière, pas d\'ombres',
+                ),
                 SizedBox(height: 4),
                 _TipRow(
                   Icons.crop_free_outlined,
-                  'Place license fully inside the frame',
+                  'Permis entier visible dans le cadre',
                 ),
                 SizedBox(height: 4),
                 _TipRow(
                   Icons.flash_off_outlined,
-                  'Avoid flash reflection on the card',
+                  'Évitez les reflets du flash',
                 ),
                 SizedBox(height: 4),
-                _TipRow(Icons.front_hand_outlined, 'Hold the camera steady'),
+                _TipRow(Icons.front_hand_outlined, 'Tenez le téléphone stable'),
               ],
             ),
           ),
           const SizedBox(height: 20),
 
           AppButton(
-            label: 'Continue to OCR preview',
+            label: 'Continuer vers l\'aperçu OCR',
             icon: Icons.auto_fix_high_outlined,
-            onPressed: _selectedImage == null || _isProcessing
+            onPressed:
+                _selectedImage == null ||
+                    _requestGuard.isProcessing ||
+                    _isValidating
                 ? null
                 : _processSelectedImage,
           ),
@@ -175,61 +162,215 @@ class _ScanPermisScreenState extends ConsumerState<ScanPermisScreen> {
     );
   }
 
+  Widget _buildPreviewArea() {
+    if (_requestGuard.isProcessing) {
+      return const DocumentScanProcessingIndicator();
+    }
+    if (_isValidating) {
+      return const _ValidatingView();
+    }
+    if (_selectedImage != null) {
+      return Image.file(
+        _selectedImage!,
+        fit: BoxFit.contain,
+        width: double.infinity,
+        height: double.infinity,
+      );
+    }
+    return const DocumentScanGuideOverlay(
+      title: 'Scanner le permis',
+      subtitle: 'Placez le permis dans le cadre, bien lisible.',
+      documentType: DocumentType.permis,
+    );
+  }
+
   Future<void> _pickImage(bool fromCamera) async {
+    if (_requestGuard.isProcessing || _isValidating) return;
     try {
       final file = await _imagePicker.pickImage(
+        context,
         source: fromCamera ? ImageSource.camera : ImageSource.gallery,
       );
       if (file == null) return;
+
+      final image = File(file.path);
+
       setState(() {
-        _selectedImage = File(file.path);
+        _isValidating = true;
+        _error = null;
+      });
+
+      final quality = await ImageQualityService.validate(image);
+
+      if (!mounted) return;
+      setState(() => _isValidating = false);
+
+      if (!quality.isValid) {
+        final shouldRetry = await _showQualityDialog(quality);
+        if (!mounted || shouldRetry) return;
+      }
+
+      setState(() {
+        _selectedImage = image;
         _selectedSource = fromCamera ? 'camera' : 'gallery';
         _error = null;
       });
-    } catch (e) {
-      setState(() => _error = 'Unable to pick image: $e');
+    } catch (_) {
+      if (mounted) {
+        setState(() {
+          _isValidating = false;
+          _error = 'Impossible de sélectionner la photo.';
+        });
+      }
     }
+  }
+
+  /// Returns true if the user wants to retake the photo.
+  Future<bool> _showQualityDialog(DocumentImageQualityResult quality) async {
+    final canUseAnyway = !quality.isBlurry;
+    final result = await showDialog<bool>(
+      context: context,
+      animationStyle: AppMotion.overlay(context),
+      barrierDismissible: false,
+      builder: (ctx) => AlertDialog(
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+        title: const Row(
+          children: [
+            Icon(
+              Icons.warning_amber_rounded,
+              color: AppColors.warning,
+              size: 22,
+            ),
+            SizedBox(width: 8),
+            Text('Photo non lisible', style: TextStyle(fontSize: 17)),
+          ],
+        ),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: quality.messages
+              .map(
+                (msg) => Padding(
+                  padding: const EdgeInsets.only(bottom: 8),
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const Padding(
+                        padding: EdgeInsets.only(top: 5),
+                        child: Icon(
+                          Icons.fiber_manual_record,
+                          size: 7,
+                          color: AppColors.textSecondary,
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          msg,
+                          style: const TextStyle(
+                            fontSize: 13,
+                            color: AppColors.textPrimary,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              )
+              .toList(),
+        ),
+        actions: [
+          if (canUseAnyway)
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(false),
+              style: TextButton.styleFrom(
+                foregroundColor: AppColors.textSecondary,
+              ),
+              child: const Text('Utiliser quand même'),
+            ),
+          ElevatedButton.icon(
+            onPressed: () => Navigator.of(ctx).pop(true),
+            icon: const Icon(Icons.camera_alt_outlined, size: 16),
+            label: const Text('Reprendre la photo'),
+            style: ElevatedButton.styleFrom(
+              backgroundColor: AppColors.primary,
+              foregroundColor: Colors.white,
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(12),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+    return result ?? true;
   }
 
   Future<void> _processSelectedImage() async {
     final image = _selectedImage;
-    if (image == null) return;
+    if (image == null || !_requestGuard.tryStart()) return;
 
     setState(() {
-      _isProcessing = true;
       _error = null;
     });
 
     try {
-      ref
-          .read(appSessionProvider.notifier)
-          .startPermisScan(source: _selectedSource);
+      final accepted = await confirmConfiguredDocumentVision(
+        context,
+        image: image,
+      );
+      if (!mounted || !accepted) return;
 
-      final ocrService = ref.read(ocrServiceProvider);
-      final rawResult = await ocrService.recognizeFromFile(image);
-      final cleanedResult = OcrTextCleaner.clean(rawResult);
-      final driverData = ocrService.parseDriverLicense(cleanedResult);
+      final notifier = ref.read(appSessionProvider.notifier);
+      notifier.startPermisScan(source: _selectedSource);
+      notifier.markActiveScanProcessing();
 
-      ref
-          .read(appSessionProvider.notifier)
-          .completePermisScan(
-            fullName: driverData.displayName ?? '',
-            licenseNumber: driverData.licenseNumber ?? '',
-            nationalId: driverData.nationalId ?? '',
-            dateOfBirth: driverData.dateOfBirth ?? '',
-            category: driverData.category ?? '',
-            confidence: driverData.confidence,
-            debugRawText: rawResult.rawText,
-            debugCleanedText: cleanedResult.rawText,
-          );
-
+      final driverData = await ref
+          .read(ocrServiceProvider)
+          .readDriverLicense(image);
       if (!mounted) return;
+      notifier.completePermisScan(driverData);
       context.push(RouteNames.permisResultPath);
-    } catch (e) {
-      setState(() => _error = 'OCR processing failed: $e');
+    } catch (error) {
+      if (!mounted) return;
+      final message = localDocumentScanErrorMessage(error, 'driving_license');
+      ref.read(appSessionProvider.notifier).rejectActiveDocumentScan(message);
+      setState(() => _error = message);
     } finally {
-      if (mounted) setState(() => _isProcessing = false);
+      _requestGuard.finish();
+      if (mounted) setState(() {});
     }
+  }
+}
+
+// ── Shared local widgets ─────────────────────────────────────────────────────
+
+class _ValidatingView extends StatelessWidget {
+  const _ValidatingView();
+
+  @override
+  Widget build(BuildContext context) {
+    return const ColoredBox(
+      color: AppColors.deepNavy,
+      child: Column(
+        mainAxisAlignment: MainAxisAlignment.center,
+        children: [
+          CircularProgressIndicator(
+            color: AppColors.cyanTech,
+            strokeWidth: 2.5,
+          ),
+          SizedBox(height: 16),
+          Text(
+            'Vérification de la qualité...',
+            style: TextStyle(
+              color: Colors.white,
+              fontSize: 13,
+              fontFamily: 'Inter',
+            ),
+          ),
+        ],
+      ),
+    );
   }
 }
 

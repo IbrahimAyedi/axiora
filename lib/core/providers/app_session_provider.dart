@@ -1,16 +1,40 @@
-import 'dart:io';
+import 'dart:async';
+import 'dart:convert';
 
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
-import 'package:firebase_storage/firebase_storage.dart';
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../domain/constat/canonical_business_status.dart';
+import '../domain/constat/legacy_to_canonical_mapper.dart';
+import '../models/ocr_result.dart';
 import '../models/models.dart';
+import '../models/insurance_scan_origin.dart';
 import '../utils/ocr_date_parser.dart';
+import '../utils/keyed_single_flight.dart';
+
+import '../services/constat_submission_service.dart';
+import '../services/constat_recovery_service.dart';
+import '../services/constat_evidence_service.dart';
+import '../services/local_draft_service.dart';
+import '../../features/constat/domain/models/reconstruction_geometry.dart';
+import '../../features/constat/domain/models/reconstruction_scene.dart';
+import '../services/local_backend.dart';
+import '../services/insurance_constat_snapshot_mapper.dart';
+import '../services/insurance_summary_mapper.dart';
+import '../services/auth_session_recovery_service.dart';
+
+final appSessionAuthProvider = Provider<FirebaseAuth>(
+  (ref) => FirebaseAuth.instance,
+);
+final appSessionFirestoreProvider = Provider<FirebaseFirestore>(
+  (ref) => FirebaseFirestore.instance,
+);
 
 final firebaseAuthUserProvider = StreamProvider<User?>(
-  (ref) => FirebaseAuth.instance.authStateChanges(),
+  (ref) => ref.watch(appSessionAuthProvider).authStateChanges(),
 );
 
 final appSessionProvider =
@@ -19,12 +43,49 @@ final appSessionProvider =
     );
 
 class AppSessionNotifier extends Notifier<AppSessionState> {
+  // Legacy recovery records cannot prove consent. Only this session's explicit
+  // confirmation of the exact draft authorizes a retry without Signature.
+  String? _confirmedSubmissionSnapshot;
+
+  Future<void> _draftPersistenceTail = Future<void>.value();
+  Future<void> _remoteDraftPersistenceTail = Future<void>.value();
+  Future<DraftDiscardResult>? _localDiscard;
+  int _localDiscardRevision = 0;
+
   @override
   AppSessionState build() {
+    _confirmedSubmissionSnapshot = null;
+    if (LocalBackendConfig.enabled) {
+      final user = ref.watch(localAuthProvider);
+      final now = DateTime.now();
+      final uid = user?['uid'] as String? ?? '';
+      final generation = _hydrationGen.begin(uid);
+      ref.onDispose(() => _hydrationGen.begin(null));
+      if (uid.isNotEmpty) {
+        Future<void>(() => _hydrateLocalBackend(uid, generation));
+      }
+      return AppSessionState(
+        currentUser: UserProfile(
+          id: uid,
+          email: user?['email'] as String? ?? '',
+          preferredLanguage: 'fr',
+          isEmailVerified: false,
+          createdAt: now,
+          updatedAt: now,
+        ),
+        scans: const [],
+        constats: const [],
+        localProfilesStatus: LocalProfilesStatus.loading,
+        localDossiersStatus: LocalDossiersStatus.loading,
+      );
+    }
     final authState = ref.watch(firebaseAuthUserProvider);
     final now = DateTime.now();
-    final authUser =
-        authState.asData?.value ?? FirebaseAuth.instance.currentUser;
+    final authUser = authState.hasValue
+        ? authState.asData?.value
+        : ref.read(appSessionAuthProvider).currentUser;
+    final generation = _hydrationGen.begin(authUser?.uid);
+    ref.onDispose(() => _hydrationGen.begin(null));
 
     final initialUser = UserProfile(
       id: authUser?.uid ?? '',
@@ -45,26 +106,386 @@ class AppSessionNotifier extends Notifier<AppSessionState> {
 
     if (authUser != null) {
       Future<void>(() async {
-        await _hydrateCurrentUserFromFirestore(authUser.uid);
-        await _loadConstatsFromFirestore(authUser.uid);
-        await _loadScansFromFirestore(authUser.uid);
+        if (!_isHydrationCurrent(authUser.uid, generation)) {
+          return;
+        }
+        await _hydrateCurrentUserFromFirestore(authUser.uid, generation);
+        if (!_isHydrationCurrent(authUser.uid, generation)) {
+          return;
+        }
+        await _loadConstatsFromFirestore(authUser.uid, generation);
+        if (!_isHydrationCurrent(authUser.uid, generation)) {
+          return;
+        }
+        await _loadScansFromFirestore(authUser.uid, generation);
+        if (!_isHydrationCurrent(authUser.uid, generation)) {
+          return;
+        }
+        await _recoverLocalDraft(authUser.uid);
       });
     }
 
     return initialState;
   }
 
-  Future<void> _hydrateCurrentUserFromFirestore(String uid) async {
-    final authUser = FirebaseAuth.instance.currentUser;
-    if (authUser == null || authUser.uid != uid) return;
+  Future<void> _hydrateLocalBackend(String uid, int generation) async {
+    final discardRevision = _localDiscardRevision;
+    final drafts = ref.read(localDraftServiceProvider);
+    final local = await drafts.loadDraft(uid);
+    if (!_isHydrationCurrent(uid, generation) ||
+        discardRevision != _localDiscardRevision) {
+      return;
+    }
+    if (local.draft != null && state.activeConstat == null) {
+      state = state.copyWith(
+        activeConstat: local.draft!.constat,
+        constats: _upsertConstat(local.draft!.constat),
+        scans: [
+          ...local.draft!.scans,
+          ...state.scans.where(
+            (scan) => !local.draft!.scans.any((saved) => saved.id == scan.id),
+          ),
+        ],
+      );
+    } else if (local.draft == null &&
+        local.status != LocalDraftLoadStatus.none) {
+      ref.read(localBackendNoticeProvider.notifier).state =
+          'Cache local illisible : conservé, création bloquée.';
+    }
+    try {
+      await refreshLocalProfiles();
+    } on LocalBackendException catch (error) {
+      if (!_isHydrationCurrent(uid, generation)) return;
+      if (state.localProfilesStatus == LocalProfilesStatus.loading) {
+        state = state.copyWith(
+          localProfilesStatus: LocalProfilesStatus.unavailable,
+        );
+      }
+      ref.read(localBackendNoticeProvider.notifier).state = error.message;
+    }
+    if (!_isHydrationCurrent(uid, generation)) return;
+    await _refreshLocalDossiers(uid, generation, discardRevision);
+  }
+
+  Future<void> _refreshLocalDossiers(
+    String uid,
+    int generation,
+    int discardRevision,
+  ) async {
+    try {
+      final remote = await ref.read(localBackendProvider).listDrafts();
+      if (!_isHydrationCurrent(uid, generation) ||
+          discardRevision != _localDiscardRevision) {
+        return;
+      }
+      final merged = {for (final c in remote) c.id: c};
+      final active = state.activeConstat;
+      if (active != null && active.status == ConstatStatus.draft) {
+        if (!merged.containsKey(active.id)) {
+          try {
+            await ref
+                .read(localBackendProvider)
+                .getDraft(active.id, remember: false);
+          } on LocalBackendException catch (error) {
+            if (error.status != 404 && error.status != 410) rethrow;
+            if (!_isHydrationCurrent(uid, generation) ||
+                discardRevision != _localDiscardRevision ||
+                state.activeConstat?.id != active.id) {
+              return;
+            }
+            // A missing resource may be an unreconciled local draft. Only
+            // the server's explicit discarded status permits cache cleanup.
+            if (error.status == 410) {
+              await _clearDiscardedDraft(active, generation);
+              if (_isHydrationCurrent(uid, generation) &&
+                  state.activeConstat?.id != active.id) {
+                state = state.copyWith(
+                  constats: merged.values.toList(),
+                  localDossiersStatus: LocalDossiersStatus.ready,
+                );
+              }
+              return;
+            }
+          }
+        }
+        if (!_isHydrationCurrent(uid, generation) ||
+            discardRevision != _localDiscardRevision ||
+            state.activeConstat?.id != active.id) {
+          return;
+        }
+        merged[active.id] = active;
+      }
+      state = state.copyWith(
+        constats: merged.values.toList(),
+        localDossiersStatus: LocalDossiersStatus.ready,
+      );
+    } on LocalBackendException catch (error) {
+      if (_isHydrationCurrent(uid, generation)) {
+        state = state.copyWith(
+          localDossiersStatus: LocalDossiersStatus.unavailable,
+        );
+        ref.read(localBackendNoticeProvider.notifier).state = error.message;
+      }
+    }
+  }
+
+  Future<void> refreshLocalBackend() async {
+    if (state.currentUser.id.isEmpty) return;
+    await _hydrateLocalBackend(state.currentUser.id, _hydrationGen.current);
+  }
+
+  Future<void> refreshLocalDossiers() async {
+    final uid = state.currentUser.id;
+    if (uid.isEmpty || !LocalBackendConfig.enabled) return;
+    await _refreshLocalDossiers(
+      uid,
+      _hydrationGen.current,
+      _localDiscardRevision,
+    );
+  }
+
+  Future<void> refreshLocalProfiles() async {
+    if (!LocalBackendConfig.enabled) {
+      return;
+    }
+    final uid = state.currentUser.id;
+    final generation = _hydrationGen.current;
+    final primary = await ref
+        .read(localBackendProvider)
+        .read('/profiles/primary');
+    if (!_isHydrationCurrent(uid, generation)) {
+      throw const LocalBackendException('La session a changé.');
+    }
+    final selections = primary['primary'] as Map;
+    final d = selections['driver']['profile'] as Map?;
+    final v = selections['vehicle']['profile'] as Map?;
+    final i = selections['insurance']['profile'] as Map?;
+    state = state.copyWith(
+      localProfilesStatus: LocalProfilesStatus.ready,
+      currentUser: state.currentUser.copyWith(
+        mainDriverProfileId: selections['driver']['id'],
+        mainVehicleProfileId: selections['vehicle']['id'],
+        mainInsuranceProfileId: selections['insurance']['id'],
+      ),
+      driverProfiles: d == null
+          ? []
+          : [DriverProfile.fromJson(Map<String, dynamic>.from(d))],
+      vehicleProfiles: v == null
+          ? []
+          : [VehicleProfile.fromJson(Map<String, dynamic>.from(v))],
+      insuranceProfiles: i == null
+          ? []
+          : [InsuranceProfile.fromJson(Map<String, dynamic>.from(i))],
+    );
+  }
+
+  Future<void> openLocalBackendDraft(Constat draft) async {
+    final active = state.activeConstat;
+    const keepLocal = LocalBackendException(
+      'Reprenez le brouillon local actif. Aucun remplacement automatique.',
+    );
+    if (draft.userId != state.currentUser.id ||
+        draft.status != ConstatStatus.draft) {
+      throw const LocalBackendException('Constat historique en lecture seule.');
+    }
+    if (active != null && active.status == ConstatStatus.draft) {
+      if (active.id != draft.id) throw keepLocal;
+      return;
+    }
+    final local = ref
+        .read(localDraftServiceProvider)
+        .inspectDraft(draft.userId);
+    final saved = local.draft;
+    if (saved != null) {
+      if (saved.constat.id != draft.id) throw keepLocal;
+      state = state.copyWith(
+        activeConstat: saved.constat,
+        constats: _upsertConstat(saved.constat),
+        scans: [
+          ...saved.scans,
+          ...state.scans.where(
+            (scan) => !saved.scans.any((item) => item.id == scan.id),
+          ),
+        ],
+      );
+      return;
+    }
+    if (local.status != LocalDraftLoadStatus.none) throw keepLocal;
+    await _persistEditableDraftLocally(draft);
+    state = state.copyWith(activeConstat: draft);
+  }
+
+  Future<void> retryLocalBackendSave() async {
+    final draft = state.activeConstat;
+    if (draft != null) {
+      await _saveLocalBackendDraft(draft);
+    }
+  }
+
+  Future<Constat> _synchronizeLocalCapture(Constat proposed) async {
+    final backend = ref.read(localBackendProvider);
+    final journal = backend.journal('/constats/${proposed.id}');
+    if (journal == null) {
+      throw const LocalBackendException('Version serveur requise.');
+    }
+    var canonical = decodeDraft(
+      requireLocalJson(requireLocalJson(journal['resource'])['constat']),
+      proposed.userId,
+    );
+    var recaptured = false;
+    for (final kind in ['driver', 'vehicle', 'insurance']) {
+      final wanted = switch (kind) {
+        'driver' => proposed.driverSnapshot,
+        'vehicle' => proposed.vehicleSnapshot,
+        _ => proposed.insuranceSnapshot,
+      };
+      final prior = switch (kind) {
+        'driver' => canonical.driverSnapshot,
+        'vehicle' => canonical.vehicleSnapshot,
+        _ => canonical.insuranceSnapshot,
+      };
+      if (wanted == null) {
+        continue;
+      }
+      if (prior != null &&
+          wanted['id'] == prior['id'] &&
+          const DeepCollectionEqualityForJson().equals(
+            profilePayload(kind, wanted),
+            profilePayload(kind, prior),
+          )) {
+        continue;
+      }
+      if (wanted['verificationStatus'] != 'confirmed') {
+        throw const LocalBackendException(
+          'Confirmez le profil avant recapture.',
+        );
+      }
+      final profileId = wanted['id'];
+      if (profileId is! String || profileId.isEmpty) {
+        throw const LocalBackendException('Identité du profil invalide.');
+      }
+      final permitScanId = kind == 'driver'
+          ? wanted['driverDocumentScanId']
+          : null;
+      await backend.saveConfirmedProfile(
+        kind,
+        profileId,
+        wanted,
+        scanId: permitScanId is String && permitScanId.isNotEmpty
+            ? permitScanId
+            : null,
+      );
+      canonical = await backend.recapture(proposed.id, kind);
+      recaptured = true;
+    }
+    if (recaptured) {
+      _confirmedSubmissionSnapshot = null;
+    }
+    final normalized = proposed.copyWith(
+      driverProfileId: canonical.driverProfileId,
+      vehicleProfileId: canonical.vehicleProfileId,
+      insuranceProfileId: canonical.insuranceProfileId,
+      driverSnapshot: canonical.driverSnapshot,
+      vehicleSnapshot: canonical.vehicleSnapshot,
+      insuranceSnapshot: canonical.insuranceSnapshot,
+      partyAInsuranceSnapshot: canonical.partyAInsuranceSnapshot,
+      partyBTargetInsuranceSnapshot: canonical.partyBTargetInsuranceSnapshot,
+      isAutoFilled: canonical.isAutoFilled,
+      officialForm: recaptured
+          ? proposed.officialForm.copyWith(
+              partyA: proposed.officialForm.partyA.copyWith(
+                signature: const [],
+              ),
+            )
+          : proposed.officialForm,
+    );
+    if (!recaptured &&
+        _confirmedSubmissionSnapshot == jsonEncode(proposed.toJson())) {
+      _confirmedSubmissionSnapshot = jsonEncode(normalized.toJson());
+    }
+    return jsonEncode(normalized.toJson()) == jsonEncode(proposed.toJson())
+        ? proposed
+        : normalized;
+  }
+
+  Future<void> _saveLocalBackendDraft(Constat draft) async {
+    // Durable local write comes first. Serialize network writes and retain the
+    // original ETag on failure; never fetch-and-overwrite after a 412.
+    state = state.copyWith(
+      activeConstat: draft,
+      constats: _upsertConstat(draft),
+    );
+    await _persistEditableDraftLocally(draft);
+    final backend = ref.read(localBackendProvider);
+    final saveGeneration = _hydrationGen.current;
+    final saveUid = draft.userId;
+    _remoteDraftPersistenceTail = _remoteDraftPersistenceTail
+        .catchError((_) {})
+        .then((_) async {
+          try {
+            if (!_hydrationGen.isCurrent(
+              uid: saveUid,
+              generation: saveGeneration,
+            )) {
+              return;
+            }
+            final synchronized = await _synchronizeLocalCapture(draft);
+            if (!_hydrationGen.isCurrent(
+              uid: saveUid,
+              generation: saveGeneration,
+            )) {
+              return;
+            }
+            await backend.saveDraft(synchronized);
+            if (identical(state.activeConstat, draft)) {
+              state = state.copyWith(
+                activeConstat: synchronized,
+                constats: _upsertConstat(synchronized),
+              );
+              await _persistEditableDraftLocally(synchronized);
+            }
+            if (state.currentUser.id == draft.userId) {
+              ref.read(localBackendNoticeProvider.notifier).state = null;
+              ref.read(localSyncConflictProvider.notifier).state = null;
+            }
+          } on LocalBackendException catch (error) {
+            if (state.currentUser.id == draft.userId) {
+              if (error is LocalSyncConflict) {
+                ref.read(localSyncConflictProvider.notifier).state = error;
+              }
+              ref.read(localBackendNoticeProvider.notifier).state =
+                  error.message;
+            }
+          }
+        });
+    await _remoteDraftPersistenceTail;
+  }
+
+  bool _isHydrationCurrent(String uid, int generation) =>
+      _hydrationGen.isCurrent(uid: uid, generation: generation) &&
+      state.currentUser.id == uid;
+
+  Future<void> _hydrateCurrentUserFromFirestore(
+    String uid,
+    int generation,
+  ) async {
+    final authUser = ref.read(appSessionAuthProvider).currentUser;
+    if (authUser == null || authUser.uid != uid) {
+      return;
+    }
 
     final currentUser = state.currentUser;
 
     try {
-      final snapshot = await FirebaseFirestore.instance
+      final userRef = ref
+          .read(appSessionFirestoreProvider)
           .collection('users')
-          .doc(uid)
-          .get();
+          .doc(uid);
+      final snapshot = await userRef.get();
+
+      if (!_isHydrationCurrent(uid, generation)) {
+        return;
+      }
 
       if (!snapshot.exists) {
         state = state.copyWith(
@@ -77,6 +498,15 @@ class AppSessionNotifier extends Notifier<AppSessionState> {
             updatedAt: currentUser.updatedAt,
           ),
         );
+        return;
+      }
+
+      final profileSnapshots = await Future.wait([
+        userRef.collection('profile').doc('insurance').get(),
+        userRef.collection('profile').doc('vehicle').get(),
+        userRef.collection('profile').doc('driver').get(),
+      ]);
+      if (!_isHydrationCurrent(uid, generation)) {
         return;
       }
 
@@ -109,6 +539,23 @@ class AppSessionNotifier extends Notifier<AppSessionState> {
           updatedAt: currentUser.updatedAt,
         );
       }
+      final insuranceData = profileSnapshots[0].data();
+      if (insuranceData != null) {
+        final hydrated = InsuranceProfile.fromJson(insuranceData);
+        if (hydrated.userId == uid) insuranceProfile = hydrated;
+      }
+      VehicleProfile? vehicleProfile;
+      final vehicleData = profileSnapshots[1].data();
+      if (vehicleData != null) {
+        final hydrated = VehicleProfile.fromJson(vehicleData);
+        if (hydrated.userId == uid) vehicleProfile = hydrated;
+      }
+      DriverProfile? driverProfile;
+      final driverData = profileSnapshots[2].data();
+      if (driverData != null) {
+        final hydrated = DriverProfile.fromJson(driverData);
+        if (hydrated.userId == uid) driverProfile = hydrated;
+      }
 
       state = state.copyWith(
         currentUser: currentUser.copyWith(
@@ -119,14 +566,25 @@ class AppSessionNotifier extends Notifier<AppSessionState> {
           insuranceNumber: insuranceNumber,
           isEmailVerified: authUser.emailVerified,
           mainInsuranceProfileId: insuranceProfile?.id,
+          mainVehicleProfileId: vehicleProfile?.id,
+          mainDriverProfileId: driverProfile?.id,
           updatedAt: currentUser.updatedAt,
           role: role,
         ),
         insuranceProfiles: insuranceProfile == null
             ? const <InsuranceProfile>[]
             : <InsuranceProfile>[insuranceProfile],
+        vehicleProfiles: vehicleProfile == null
+            ? const <VehicleProfile>[]
+            : <VehicleProfile>[vehicleProfile],
+        driverProfiles: driverProfile == null
+            ? const <DriverProfile>[]
+            : <DriverProfile>[driverProfile],
       );
     } catch (_) {
+      if (!_isHydrationCurrent(uid, generation)) {
+        return;
+      }
       state = state.copyWith(
         currentUser: currentUser.copyWith(
           id: uid,
@@ -140,14 +598,19 @@ class AppSessionNotifier extends Notifier<AppSessionState> {
     }
   }
 
-  Future<void> _loadConstatsFromFirestore(String userId) async {
+  Future<void> _loadConstatsFromFirestore(String userId, int generation) async {
     try {
-      final snapshot = await FirebaseFirestore.instance
+      final snapshot = await ref
+          .read(appSessionFirestoreProvider)
           .collection('users')
           .doc(userId)
           .collection('constats')
           .orderBy('createdAt', descending: true)
           .get();
+
+      if (!_isHydrationCurrent(userId, generation)) {
+        return;
+      }
 
       if (snapshot.docs.isEmpty) {
         return;
@@ -196,10 +659,6 @@ class AppSessionNotifier extends Notifier<AppSessionState> {
       );
 
       debugPrint('Loaded ${loadedConstats.length} constats from Firestore');
-
-      // Backfill: create any notifications that were missed for pending
-      // approval constats (e.g. written before the rules fix was deployed).
-      await _ensureNotificationsForPendingConstats();
     } catch (e) {
       debugPrint('Error loading constats from Firestore: $e');
       // Don't crash - keep local state
@@ -214,12 +673,20 @@ class AppSessionNotifier extends Notifier<AppSessionState> {
         return;
       }
 
-      await FirebaseFirestore.instance
-          .collection('users')
-          .doc(userId)
-          .collection('constats')
-          .doc(constat.id)
-          .set(constat.toJson(), SetOptions(merge: true));
+      if (constat.status == ConstatStatus.draft) {
+        await ref.read(constatRemotePersistenceProvider).saveConstat(constat);
+      } else {
+        await FirebaseFirestore.instance
+            .collection('users')
+            .doc(userId)
+            .collection('constats')
+            .doc(constat.id)
+            .set(
+              constat.toJson(includeReconstruction: false)
+                ..remove('photoScansSnapshot'),
+              SetOptions(merge: true),
+            );
+      }
 
       debugPrint('Saved constat ${constat.id} to Firestore');
     } catch (e) {
@@ -228,14 +695,19 @@ class AppSessionNotifier extends Notifier<AppSessionState> {
     }
   }
 
-  Future<void> _loadScansFromFirestore(String userId) async {
+  Future<void> _loadScansFromFirestore(String userId, int generation) async {
     try {
-      final snapshot = await FirebaseFirestore.instance
+      final snapshot = await ref
+          .read(appSessionFirestoreProvider)
           .collection('users')
           .doc(userId)
           .collection('scans')
           .orderBy('createdAt', descending: true)
           .get();
+
+      if (!_isHydrationCurrent(userId, generation)) {
+        return;
+      }
 
       if (snapshot.docs.isEmpty) {
         return;
@@ -284,65 +756,10 @@ class AppSessionNotifier extends Notifier<AppSessionState> {
     }
   }
 
-  Future<void> _saveScanToFirestore(DocumentScan scan) async {
-    try {
-      final userId = scan.userId;
-      if (userId.isEmpty) {
-        debugPrint('Cannot save scan: userId is empty');
-        return;
-      }
-
-      await FirebaseFirestore.instance
-          .collection('users')
-          .doc(userId)
-          .collection('scans')
-          .doc(scan.id)
-          .set(scan.toJson(), SetOptions(merge: true));
-
-      debugPrint('Saved scan ${scan.id} to Firestore');
-    } catch (e) {
-      debugPrint('Error saving scan to Firestore: $e');
-      // Don't crash - local state is already updated
-    }
-  }
-
-  Future<String?> _uploadPhotoToStorage({
-    required String userId,
-    required String scanId,
-    required String localFilePath,
-  }) async {
-    try {
-      final file = File(localFilePath);
-      if (!await file.exists()) {
-        debugPrint('Photo file does not exist: $localFilePath');
-        return null;
-      }
-
-      // Storage path: users/{userId}/scans/{scanId}/photo.jpg
-      final storageRef = FirebaseStorage.instance
-          .ref()
-          .child('users')
-          .child(userId)
-          .child('scans')
-          .child(scanId)
-          .child('photo.jpg');
-
-      debugPrint('Uploading photo to Storage: ${storageRef.fullPath}');
-
-      final uploadTask = storageRef.putFile(file);
-      final snapshot = await uploadTask;
-      final downloadUrl = await snapshot.ref.getDownloadURL();
-
-      debugPrint('Photo uploaded successfully: $downloadUrl');
-      return downloadUrl;
-    } catch (e) {
-      debugPrint('Error uploading photo to Storage: $e');
+  String? _stringOrNull(Object? value) {
+    if (value is! String) {
       return null;
     }
-  }
-
-  String? _stringOrNull(Object? value) {
-    if (value is! String) return null;
     final trimmed = value.trim();
     return trimmed.isEmpty ? null : trimmed;
   }
@@ -406,7 +823,9 @@ class AppSessionNotifier extends Notifier<AppSessionState> {
 
   void markActiveScanProcessing() {
     final activeScan = state.activeScan;
-    if (activeScan == null) return;
+    if (activeScan == null) {
+      return;
+    }
 
     final updatedScan = activeScan.copyWith(
       status: DocumentScanStatus.processing,
@@ -420,9 +839,40 @@ class AppSessionNotifier extends Notifier<AppSessionState> {
     );
   }
 
+  void rejectActiveDocumentScan(String errorMessage) {
+    final activeScan = state.activeScan;
+    if (activeScan == null) {
+      return;
+    }
+    final now = DateTime.now();
+    final failedScan = activeScan.copyWith(
+      status: DocumentScanStatus.failed,
+      ocrRawText: null,
+      extractedData: null,
+      confidenceScore: null,
+      qualityScore: null,
+      ocrWarnings: const [],
+      fieldConfidence: const {},
+      ocrEngine: null,
+      processingMs: null,
+      relatedProfileId: null,
+      relatedProfileType: null,
+      notes: errorMessage,
+      errorMessage: errorMessage,
+      processedAt: now,
+      updatedAt: now,
+    );
+    state = state.copyWith(
+      activeScan: failedScan,
+      scans: _upsertScan(failedScan),
+    );
+  }
+
   void completeActiveScan() {
     final activeScan = state.activeScan;
-    if (activeScan == null) return;
+    if (activeScan == null) {
+      return;
+    }
 
     final now = DateTime.now();
     final extractedData = <String, dynamic>{
@@ -495,12 +945,17 @@ class AppSessionNotifier extends Notifier<AppSessionState> {
     required String model,
     required String vin,
     double confidence = 0.0,
+    Set<String> uncertainFields = const {},
+    String? manufacturerType,
     String? registrationDate,
     String? debugRawText,
     String? debugCleanedText,
   }) {
     final activeScan = state.activeScan;
-    if (activeScan == null) return;
+    if (activeScan == null ||
+        activeScan.scanType != DocumentScanType.carteGrise) {
+      return;
+    }
 
     final now = DateTime.now();
     final confidenceLevel = confidence >= 0.70
@@ -520,37 +975,17 @@ class AppSessionNotifier extends Notifier<AppSessionState> {
       'model': model,
       'vin': vin,
       'registrationDate': registrationDate,
+      'manufacturerType': ?manufacturerType,
       'qualityLabel': qualityLabel,
       'qualityScore': confidence,
       'confidenceLevel': confidenceLevel,
+      'uncertainFields': uncertainFields.toList(),
       'summary':
           'Carte grise data was extracted and attached to the vehicle profile flow.',
       if (kDebugMode && debugRawText != null) '_debug_raw_ocr': debugRawText,
-      if (kDebugMode && debugCleanedText != null) '_debug_cleaned_ocr': debugCleanedText,
+      if (kDebugMode && debugCleanedText != null)
+        '_debug_cleaned_ocr': debugCleanedText,
     };
-
-    final existingVehicle = state.mainVehicleProfile;
-    final vehicleProfile =
-        (existingVehicle ??
-                VehicleProfile(
-                  id: _id('vehicle'),
-                  userId: state.currentUser.id,
-                  plateNumber: plateNumber,
-                  isPrimary: true,
-                  verificationStatus: ProfileVerificationStatus.extracted,
-                  createdAt: now,
-                  updatedAt: now,
-                ))
-            .copyWith(
-              plateNumber: plateNumber,
-              brand: brand,
-              model: model,
-              vin: vin,
-              registrationDocumentScanId: activeScan.id,
-              isPrimary: true,
-              verificationStatus: ProfileVerificationStatus.extracted,
-              updatedAt: now,
-            );
 
     final completedScan = activeScan.copyWith(
       status: DocumentScanStatus.completed,
@@ -558,20 +993,13 @@ class AppSessionNotifier extends Notifier<AppSessionState> {
       extractedData: extractedData,
       confidenceScore: confidence,
       qualityScore: confidence,
-      relatedProfileId: vehicleProfile.id,
-      relatedProfileType: ProfileType.vehicle,
       notes: extractedData['summary'] as String?,
       processedAt: now,
       updatedAt: now,
     );
 
     state = state.copyWith(
-      currentUser: state.currentUser.copyWith(
-        mainVehicleProfileId: vehicleProfile.id,
-        updatedAt: now,
-      ),
       activeScan: completedScan,
-      vehicleProfiles: _upsertVehicleProfile(vehicleProfile),
       scans: _upsertScan(completedScan),
     );
   }
@@ -596,91 +1024,36 @@ class AppSessionNotifier extends Notifier<AppSessionState> {
     return scan;
   }
 
-  void completePermisScan({
-    required String fullName,
-    required String licenseNumber,
-    required String nationalId,
-    required String dateOfBirth,
-    required String category,
-    double confidence = 0.0,
-    String? debugRawText,
-    String? debugCleanedText,
-  }) {
+  void completePermisScan(DriverLicenseData data) {
     final activeScan = state.activeScan;
-    if (activeScan == null) return;
-
+    if (activeScan == null ||
+        activeScan.scanType != DocumentScanType.driverLicense) {
+      return;
+    }
     final now = DateTime.now();
-    final confidenceLevel = confidence >= 0.70
-        ? 'good'
-        : confidence >= 0.40
-        ? 'medium'
-        : 'weak';
-    final qualityLabel = confidence >= 0.70
-        ? 'License recognized'
-        : confidence >= 0.40
-        ? 'Partial recognition'
-        : 'Low confidence';
-    final extractedData = <String, dynamic>{
-      'fullName': fullName,
-      'licenseNumber': licenseNumber,
-      'nationalId': nationalId,
-      'dateOfBirth': dateOfBirth,
-      'category': category,
-      'qualityLabel': qualityLabel,
-      'qualityScore': confidence,
-      'confidenceLevel': confidenceLevel,
-      'summary': 'Driver license data extracted from permis scan.',
-      if (kDebugMode && debugRawText != null) '_debug_raw_ocr': debugRawText,
-      if (kDebugMode && debugCleanedText != null) '_debug_cleaned_ocr': debugCleanedText,
-    };
-
-    final existing = state.mainDriverProfile;
-    final driverProfile =
-        (existing ??
-                DriverProfile(
-                  id: _id('driver'),
-                  userId: state.currentUser.id,
-                  fullName: fullName,
-                  isPrimary: true,
-                  verificationStatus: ProfileVerificationStatus.extracted,
-                  createdAt: now,
-                  updatedAt: now,
-                ))
-            .copyWith(
-              fullName: fullName.isEmpty ? existing?.fullName : fullName,
-              licenseNumber: licenseNumber.isEmpty ? null : licenseNumber,
-              nationalId: nationalId.isEmpty ? null : nationalId,
-              // Parse raw OCR date string → DateTime? (null kept if parsing fails)
-              dateOfBirth: OcrDateParser.tryParse(dateOfBirth) ?? existing?.dateOfBirth,
-              licenseCategory: category.isEmpty ? null : category,
-              driverDocumentScanId: activeScan.id,
-              isPrimary: true,
-              verificationStatus: ProfileVerificationStatus.extracted,
-              updatedAt: now,
-            );
-
-    final completedScan = activeScan.copyWith(
+    final scan = activeScan.copyWith(
       status: DocumentScanStatus.completed,
-      ocrRawText: licenseNumber,
-      extractedData: extractedData,
-      confidenceScore: confidence,
-      qualityScore: confidence,
-      relatedProfileId: driverProfile.id,
-      relatedProfileType: ProfileType.driver,
-      notes: extractedData['summary'] as String?,
+      extractedData: {
+        'fullName': data.displayName,
+        'firstName': data.firstName,
+        'lastName': data.lastName,
+        'licenseNumber': data.licenseNumber,
+        'nationalId': data.nationalId,
+        'dateOfBirth': data.dateOfBirth,
+        'birthPlace': data.birthPlace,
+        'issueDate': data.issueDate,
+        'expiryDate': data.expiryDate,
+        'category': data.category,
+        'qualityScore': data.confidence,
+        'confidenceLevel': data.confidenceLevel.name,
+        'uncertainFields': data.uncertainFields.toList(),
+      },
+      confidenceScore: data.confidence,
+      qualityScore: data.confidence,
       processedAt: now,
       updatedAt: now,
     );
-
-    state = state.copyWith(
-      currentUser: state.currentUser.copyWith(
-        mainDriverProfileId: driverProfile.id,
-        updatedAt: now,
-      ),
-      activeScan: completedScan,
-      driverProfiles: _upsertDriverProfile(driverProfile),
-      scans: _upsertScan(completedScan),
-    );
+    state = state.copyWith(activeScan: scan, scans: _upsertScan(scan));
   }
 
   // ---------------------------------------------------------------------------
@@ -703,19 +1076,20 @@ class AppSessionNotifier extends Notifier<AppSessionState> {
     return scan;
   }
 
-  void completeAssuranceScan({
-    required String insuranceNumber,
-    required String companyName,
-    required String policyHolderName,
-    required String policyType,
-    required String validFrom,
-    required String validTo,
+  void completeAssuranceScan(
+    Map<String, dynamic> fields, {
     double confidence = 0.0,
-    String? debugRawText,
-    String? debugCleanedText,
+    List<String>? warnings,
+    Map<String, double>? fieldConfidence,
+    String? engine,
+    int? processingMs,
+    bool reviewOnly = false,
   }) {
     final activeScan = state.activeScan;
-    if (activeScan == null) return;
+    if (activeScan == null ||
+        activeScan.scanType != DocumentScanType.insurance) {
+      return;
+    }
 
     final now = DateTime.now();
     final confidenceLevel = confidence >= 0.70
@@ -728,20 +1102,46 @@ class AppSessionNotifier extends Notifier<AppSessionState> {
         : confidence >= 0.40
         ? 'Partial recognition'
         : 'Low confidence';
+
+    final insuranceNumber =
+        fields['contractNumber']?.toString() ??
+        fields['insuranceNumber']?.toString() ??
+        '';
+    final companyName = fields['companyName']?.toString() ?? '';
+    final policyHolderName = fields['policyHolderName']?.toString() ?? '';
+    final policyType = fields['policyType']?.toString() ?? '';
     final extractedData = <String, dynamic>{
-      'insuranceNumber': insuranceNumber,
-      'companyName': companyName,
-      'policyHolderName': policyHolderName,
-      'policyType': policyType,
-      'validFrom': validFrom,
-      'validTo': validTo,
+      ...fields,
       'qualityLabel': qualityLabel,
       'qualityScore': confidence,
       'confidenceLevel': confidenceLevel,
+      'warnings': ?warnings,
+      'fieldConfidence': ?fieldConfidence,
+      'engine': ?engine,
+      'processingMs': ?processingMs,
       'summary': 'Insurance attestation data extracted from assurance scan.',
-      if (kDebugMode && debugRawText != null) '_debug_raw_ocr': debugRawText,
-      if (kDebugMode && debugCleanedText != null) '_debug_cleaned_ocr': debugCleanedText,
     };
+    final completedScan = activeScan.copyWith(
+      status: DocumentScanStatus.completed,
+      ocrRawText: insuranceNumber,
+      extractedData: extractedData,
+      confidenceScore: confidence,
+      qualityScore: confidence,
+      fieldConfidence: fieldConfidence ?? const {},
+      ocrWarnings: warnings ?? const [],
+      ocrEngine: engine,
+      processingMs: processingMs,
+      notes: extractedData['summary'] as String?,
+      processedAt: now,
+      updatedAt: now,
+    );
+    if (reviewOnly) {
+      state = state.copyWith(
+        activeScan: completedScan,
+        scans: _upsertScan(completedScan),
+      );
+      return;
+    }
 
     final existing = state.mainInsuranceProfile;
     final insuranceProfile =
@@ -773,17 +1173,9 @@ class AppSessionNotifier extends Notifier<AppSessionState> {
               updatedAt: now,
             );
 
-    final completedScan = activeScan.copyWith(
-      status: DocumentScanStatus.completed,
-      ocrRawText: insuranceNumber,
-      extractedData: extractedData,
-      confidenceScore: confidence,
-      qualityScore: confidence,
+    final linkedScan = completedScan.copyWith(
       relatedProfileId: insuranceProfile.id,
       relatedProfileType: ProfileType.insurance,
-      notes: extractedData['summary'] as String?,
-      processedAt: now,
-      updatedAt: now,
     );
 
     state = state.copyWith(
@@ -791,33 +1183,312 @@ class AppSessionNotifier extends Notifier<AppSessionState> {
         mainInsuranceProfileId: insuranceProfile.id,
         updatedAt: now,
       ),
-      activeScan: completedScan,
+      activeScan: linkedScan,
       insuranceProfiles: _upsertInsuranceProfile(insuranceProfile),
+      scans: _upsertScan(linkedScan),
+    );
+  }
+
+  Future<void> saveConfirmedInsuranceProfile(InsuranceProfile profile) async {
+    final now = DateTime.now();
+    final updatedProfile = profile.copyWith(
+      verificationStatus: ProfileVerificationStatus.confirmed,
+      updatedAt: now,
+    );
+    final activeScan = state.activeScan;
+    final completedScan =
+        activeScan != null &&
+            activeScan.userId == updatedProfile.userId &&
+            activeScan.scanType == DocumentScanType.insurance
+        ? activeScan.copyWith(
+            status: DocumentScanStatus.completed,
+            relatedProfileId: updatedProfile.id,
+            relatedProfileType: ProfileType.insurance,
+            processedAt: activeScan.processedAt ?? now,
+            updatedAt: now,
+          )
+        : null;
+    await _persistProfileAndScan(
+      userId: updatedProfile.userId,
+      profileDocument: 'insurance',
+      profileData: updatedProfile.toJson(),
+      scan: completedScan,
+    );
+    state = state.copyWith(
+      insuranceProfiles: _upsertInsuranceProfile(updatedProfile),
+      activeScan: completedScan ?? state.activeScan,
+      scans: completedScan == null ? state.scans : _upsertScan(completedScan),
+      currentUser: state.currentUser.copyWith(
+        mainInsuranceProfileId: updatedProfile.id,
+        updatedAt: now,
+      ),
+    );
+  }
+
+  Future<void> saveConfirmedDriverProfile({bool attachToDraft = true}) async {
+    final profile = state.mainDriverProfile;
+    if (profile == null) {
+      throw StateError('No driver profile to persist.');
+    }
+    final now = DateTime.now();
+    final updatedProfile = profile.copyWith(
+      verificationStatus: ProfileVerificationStatus.confirmed,
+      updatedAt: now,
+    );
+    final activeScan = state.activeScan;
+    final completedScan =
+        activeScan != null &&
+            activeScan.userId == profile.userId &&
+            activeScan.scanType == DocumentScanType.driverLicense
+        ? activeScan.copyWith(
+            status: DocumentScanStatus.completed,
+            relatedProfileId: profile.id,
+            relatedProfileType: ProfileType.driver,
+            processedAt: activeScan.processedAt ?? now,
+            updatedAt: now,
+          )
+        : null;
+    await _persistProfileAndScan(
+      userId: profile.userId,
+      profileDocument: 'driver',
+      profileData: updatedProfile.toJson(),
+      scan: completedScan,
+    );
+    state = state.copyWith(
+      currentUser: state.currentUser.copyWith(
+        mainDriverProfileId: updatedProfile.id,
+        updatedAt: now,
+      ),
+      driverProfiles: _upsertDriverProfile(updatedProfile),
+      activeScan: completedScan ?? state.activeScan,
+      scans: completedScan == null ? state.scans : _upsertScan(completedScan),
+    );
+    if (attachToDraft) updateDriverStep();
+  }
+
+  Future<void> saveConfirmedVehicleProfile() async {
+    final profile = state.mainVehicleProfile;
+    if (profile == null) {
+      throw StateError('No vehicle profile to persist.');
+    }
+    final now = DateTime.now();
+    final updatedProfile = profile.copyWith(
+      verificationStatus: ProfileVerificationStatus.confirmed,
+      updatedAt: now,
+    );
+    final activeScan = state.activeScan;
+    final completedScan =
+        activeScan != null &&
+            activeScan.userId == profile.userId &&
+            activeScan.scanType == DocumentScanType.carteGrise
+        ? activeScan.copyWith(
+            status: DocumentScanStatus.completed,
+            relatedProfileId: profile.id,
+            relatedProfileType: ProfileType.vehicle,
+            processedAt: activeScan.processedAt ?? now,
+            updatedAt: now,
+          )
+        : null;
+    await _persistProfileAndScan(
+      userId: profile.userId,
+      profileDocument: 'vehicle',
+      profileData: updatedProfile.toJson(),
+      scan: completedScan,
+    );
+    state = state.copyWith(
+      currentUser: state.currentUser.copyWith(
+        mainVehicleProfileId: updatedProfile.id,
+        updatedAt: now,
+      ),
+      vehicleProfiles: _upsertVehicleProfile(updatedProfile),
+      activeScan: completedScan ?? state.activeScan,
+      scans: completedScan == null ? state.scans : _upsertScan(completedScan),
+    );
+    updateVehicleStep();
+  }
+
+  Future<void> _persistProfileAndScan({
+    required String userId,
+    required String profileDocument,
+    required Map<String, dynamic> profileData,
+    DocumentScan? scan,
+  }) async {
+    if (userId.isEmpty || userId != state.currentUser.id) {
+      throw StateError(
+        'Profile owner does not match the authenticated session.',
+      );
+    }
+    if (LocalBackendConfig.enabled) {
+      await ref
+          .read(localBackendProvider)
+          .saveConfirmedProfile(
+            profileDocument,
+            profileData['id'] as String,
+            profileData,
+            scanId: scan?.id,
+            ownerName: scan?.scanType == DocumentScanType.carteGrise
+                ? profileData['ownerName'] as String?
+                : null,
+          );
+      return;
+    }
+    final firestore = ref.read(appSessionFirestoreProvider);
+    final userRef = firestore.collection('users').doc(userId);
+    final batch = firestore.batch();
+    batch.set(
+      userRef.collection('profile').doc(profileDocument),
+      profileData,
+      SetOptions(merge: true),
+    );
+    if (scan != null) {
+      batch.set(
+        userRef.collection('scans').doc(scan.id),
+        scan.toJson(),
+        SetOptions(merge: true),
+      );
+    }
+    await batch.commit();
+  }
+
+  void clearTemporaryInsuranceScan() {
+    if (state.activeScan?.scanType == DocumentScanType.insurance) {
+      state = state.copyWith(activeScan: null);
+    }
+  }
+
+  Future<void> saveConfirmedConstatPartyAInsurance(InsuranceProfile profile) {
+    final draft = state.activeConstat;
+    if (draft == null) {
+      return Future<void>.value();
+    }
+    return _setActiveConstat(
+      InsuranceConstatSnapshotMapper.applyConfirmed(
+        draft: draft,
+        origin: InsuranceScanOrigin.constatPartyA,
+        insurance: profile,
+        now: DateTime.now(),
+      ),
+    );
+  }
+
+  Future<void> saveConfirmedConstatPartyBInsurance(InsuranceProfile profile) {
+    final draft = state.activeConstat;
+    if (draft == null) {
+      return Future<void>.value();
+    }
+    return _setActiveConstat(
+      InsuranceConstatSnapshotMapper.applyConfirmed(
+        draft: draft,
+        origin: InsuranceScanOrigin.constatPartyB,
+        insurance: profile,
+        now: DateTime.now(),
+      ),
+    );
+  }
+
+  void failAssuranceScan(String errorMessage) {
+    rejectActiveDocumentScan(errorMessage);
+  }
+
+  bool hasResumableLocalDraft() {
+    return state.recovery.status == ConstatRecoveryStatus.editableDraft ||
+        state.recovery.status == ConstatRecoveryStatus.failedSubmission;
+  }
+
+  void restoreLocalDraft() {
+    final draft = state.recovery.draft;
+    final recoveryStatus = state.recovery.status;
+    final uid = state.currentUser.id.trim();
+    if (draft == null ||
+        uid.isEmpty ||
+        draft.userId != uid ||
+        (recoveryStatus != ConstatRecoveryStatus.editableDraft &&
+            recoveryStatus != ConstatRecoveryStatus.failedSubmission)) {
+      return;
+    }
+
+    final linkedScanIds = <String>{
+      ...draft.photoScanIds,
+      ...draft.supportingDocumentScanIds,
+    };
+    final existingCurrentUserScans = state.scans
+        .where((scan) => scan.userId == uid)
+        .toList();
+    final recoveredDraftScans = state.recovery.scans
+        .where((scan) => scan.userId == uid && linkedScanIds.contains(scan.id))
+        .toList();
+
+    state = state.copyWith(
+      activeConstat: draft,
+      constats: _upsertConstat(draft),
+      scans: mergeRecoveredScans(
+        existing: existingCurrentUserScans,
+        recovered: recoveredDraftScans,
+      ),
+    );
+  }
+
+  void updateMainInsuranceProfileInState(InsuranceProfile profile) {
+    state = state.copyWith(
+      insuranceProfiles: _upsertInsuranceProfile(profile),
+      currentUser: state.currentUser.copyWith(
+        mainInsuranceProfileId: profile.id,
+      ),
+    );
+  }
+
+  Future<void> signOut() async {
+    if (LocalBackendConfig.enabled) {
+      await _remoteDraftPersistenceTail.catchError((_) {});
+      try {
+        await ref.read(localBackendProvider).logout();
+      } on LocalBackendException catch (error) {
+        ref.read(localBackendNoticeProvider.notifier).state = error.message;
+      } finally {
+        ref.read(localAuthProvider.notifier).state = null;
+      }
+      return;
+    }
+    await signOutFirebaseSession();
+    // Auth listener handles the rest
+  }
+
+  void completeActiveScanDemo() {
+    final activeScan = state.activeScan;
+    if (activeScan == null) {
+      return;
+    }
+
+    final completedScan = activeScan.copyWith(
+      status: DocumentScanStatus.completed,
+      updatedAt: DateTime.now(),
+    );
+    state = state.copyWith(
+      activeScan: completedScan,
       scans: _upsertScan(completedScan),
     );
   }
 
   void updateCarteGriseDraft({
     required String plateNumber,
-    required String ownerName,
     required String brand,
-    required String model,
+    required String manufacturerType,
     required String vin,
+    String? model,
+    DateTime? firstRegistrationDate,
+    String? ownerName,
   }) {
     final activeScan = state.activeScan;
     final now = DateTime.now();
     final extractedData = <String, dynamic>{
       ...?activeScan?.extractedData,
       'plateNumber': plateNumber,
-      'ownerName': ownerName,
       'brand': brand,
-      'model': model,
+      'manufacturerType': manufacturerType,
       'vin': vin,
       'qualityLabel':
           activeScan?.extractedData?['qualityLabel'] as String? ??
           'Document recognized',
-      'qualityScore':
-          activeScan?.extractedData?['qualityScore'] as double? ?? 0.91,
       'summary':
           activeScan?.extractedData?['summary'] as String? ??
           'Carte grise data was extracted and attached to the vehicle profile flow.',
@@ -836,13 +1507,28 @@ class AppSessionNotifier extends Notifier<AppSessionState> {
       );
     }
 
-    final existingVehicle = state.mainVehicleProfile;
+    final existingVehicle =
+        state.mainVehicleProfile ??
+        (activeScan?.scanType == DocumentScanType.carteGrise
+            ? VehicleProfile(
+                id: _id('vehicle'),
+                userId: state.currentUser.id,
+                plateNumber: plateNumber,
+                isPrimary: true,
+                verificationStatus: ProfileVerificationStatus.extracted,
+                createdAt: now,
+                updatedAt: now,
+              )
+            : null);
     if (existingVehicle != null) {
       final updatedVehicle = existingVehicle.copyWith(
         plateNumber: plateNumber,
         brand: brand,
-        model: model,
         vin: vin,
+        ownerName: ownerName ?? existingVehicle.ownerName,
+        model: model?.isNotEmpty == true ? model : existingVehicle.model,
+        firstRegistrationDate:
+            firstRegistrationDate ?? existingVehicle.firstRegistrationDate,
         registrationDocumentScanId:
             activeScan?.id ?? existingVehicle.registrationDocumentScanId,
         verificationStatus: ProfileVerificationStatus.extracted,
@@ -850,12 +1536,42 @@ class AppSessionNotifier extends Notifier<AppSessionState> {
       );
 
       state = state.copyWith(
+        currentUser: state.currentUser.copyWith(
+          mainVehicleProfileId: updatedVehicle.id,
+          updatedAt: now,
+        ),
         vehicleProfiles: _upsertVehicleProfile(updatedVehicle),
       );
     }
   }
 
-  void startDraftConstat() {
+  Future<void> startDraftConstat() async {
+    if (LocalBackendConfig.enabled) {
+      if (state.activeConstat?.status == ConstatStatus.draft) {
+        return;
+      }
+      try {
+        final backend = ref.read(localBackendProvider);
+        final local = await ref
+            .read(localDraftServiceProvider)
+            .loadDraft(state.currentUser.id);
+        if (local.status != LocalDraftLoadStatus.none) {
+          throw const LocalBackendException(
+            'Un brouillon local doit être repris avant toute création.',
+          );
+        }
+        final draft = await backend.createDraft();
+        await _persistEditableDraftLocally(draft);
+        state = state.copyWith(
+          activeConstat: draft,
+          constats: _upsertConstat(draft),
+        );
+        ref.read(localBackendNoticeProvider.notifier).state = null;
+      } on LocalBackendException catch (error) {
+        ref.read(localBackendNoticeProvider.notifier).state = error.message;
+      }
+      return;
+    }
     final now = DateTime.now();
     final current = state.activeConstat;
 
@@ -893,35 +1609,64 @@ class AppSessionNotifier extends Notifier<AppSessionState> {
       constats: _upsertConstat(draft),
     );
 
-    // Save to Firestore asynchronously
-    _saveConstatToFirestore(draft);
+    await _persistEditableDraftLocally(draft);
+    _queueConstatFirestoreSave(draft);
   }
 
-  void saveAccidentDetails({
+  Future<void> saveAccidentDetails({
     required DateTime? dateTime,
     required String location,
+    double? latitude,
+    double? longitude,
     required String description,
     required String notes,
     required List<Map<String, dynamic>>? extractedEntities,
+    OfficialConstatForm? officialForm,
   }) {
     final draft = state.activeConstat;
-    if (draft == null) return;
+    if (draft == null) {
+      return Future<void>.value();
+    }
 
     final updated = draft.copyWith(
       accidentDateTime: dateTime,
       accidentLocation: location.isEmpty ? null : location,
+      accidentLatitude: latitude ?? draft.accidentLatitude,
+      accidentLongitude: longitude ?? draft.accidentLongitude,
       accidentDescription: description.isEmpty ? null : description,
       notes: notes.isEmpty ? null : notes,
       extractedEntities: extractedEntities,
+      officialForm: officialForm ?? draft.officialForm,
       updatedAt: DateTime.now(),
     );
 
-    _setActiveConstat(updated);
+    return _setActiveConstat(updated);
+  }
+
+  Future<void> saveAccidentLocation({
+    required String location,
+    required double latitude,
+    required double longitude,
+  }) {
+    final draft = state.activeConstat;
+    if (draft == null) {
+      return Future<void>.value();
+    }
+    return _setActiveConstat(
+      draft.copyWith(
+        accidentLocation: location.trim().isEmpty ? null : location.trim(),
+        accidentLatitude: latitude,
+        accidentLongitude: longitude,
+        updatedAt: DateTime.now(),
+      ),
+    );
   }
 
   void updateAccidentStep() {
     final draft = state.activeConstat;
-    if (draft == null) return;
+    if (draft == null) {
+      return;
+    }
 
     final updated = draft.copyWith(
       accidentDateTime: DateTime.now().subtract(const Duration(minutes: 45)),
@@ -938,7 +1683,9 @@ class AppSessionNotifier extends Notifier<AppSessionState> {
 
   void updateDriverStep() {
     final draft = state.activeConstat;
-    if (draft == null) return;
+    if (draft == null) {
+      return;
+    }
 
     final updated = draft.copyWith(
       driverProfileId: state.mainDriverProfile?.id,
@@ -950,14 +1697,33 @@ class AppSessionNotifier extends Notifier<AppSessionState> {
     _setActiveConstat(updated);
   }
 
-  void saveConstatDriverDraft({
+  Future<void> saveConstatDriverDraft({
     required String fullName,
     required String licenseNumber,
     required String nationalId,
-    required String phoneNumber,
+    String? officialAddress,
+    bool updateOfficialName = false,
+    String? phoneNumber,
+    String? firstName,
+    String? lastName,
+    String? dateOfBirth,
+    String? birthPlace,
+    String? issueDate,
+    String? expiryDate,
+    String? category,
+    bool reviewedPermit = false,
   }) {
     final now = DateTime.now();
-    final existing = state.mainDriverProfile;
+    final draft = state.activeConstat;
+    final snapshot = draft?.driverSnapshot;
+    final savedAddress = snapshot?['address'];
+    final existing =
+        snapshot != null &&
+            snapshot['driverDocumentScanId'] is String &&
+            snapshot['id'] is String &&
+            snapshot['userId'] == state.currentUser.id
+        ? DriverProfile.fromJson(snapshot)
+        : state.mainDriverProfile;
     final driverProfile =
         (existing ??
                 DriverProfile(
@@ -971,29 +1737,118 @@ class AppSessionNotifier extends Notifier<AppSessionState> {
                 ))
             .copyWith(
               fullName: fullName,
+              firstName: firstName ?? existing?.firstName,
+              lastName: lastName ?? existing?.lastName,
+              birthPlace: birthPlace ?? existing?.birthPlace,
               licenseNumber: licenseNumber.isEmpty ? null : licenseNumber,
               nationalId: nationalId.isEmpty ? null : nationalId,
-              phoneNumber: phoneNumber.isEmpty ? null : phoneNumber,
+              dateOfBirth: dateOfBirth == null
+                  ? existing?.dateOfBirth
+                  : OcrDateParser.tryParse(dateOfBirth),
+              licenseIssueDate: issueDate == null
+                  ? existing?.licenseIssueDate
+                  : OcrDateParser.tryParse(issueDate),
+              licenseExpiryDate: expiryDate == null
+                  ? existing?.licenseExpiryDate
+                  : OcrDateParser.tryParse(expiryDate),
+              licenseCategory: category ?? existing?.licenseCategory,
+              address: savedAddress is String && savedAddress.trim().isNotEmpty
+                  ? savedAddress
+                  : existing?.address,
+              phoneNumber: phoneNumber?.trim().isNotEmpty == true
+                  ? phoneNumber
+                  : existing?.phoneNumber,
+              driverDocumentScanId: reviewedPermit
+                  ? state.activeScan?.id ?? existing?.driverDocumentScanId
+                  : existing?.driverDocumentScanId,
               isPrimary: true,
               verificationStatus: ProfileVerificationStatus.confirmed,
               updatedAt: now,
             );
 
+    final activeScan = state.activeScan;
+    final reviewedScan =
+        activeScan != null &&
+            activeScan.scanType == DocumentScanType.driverLicense &&
+            (reviewedPermit || activeScan.id == existing?.driverDocumentScanId)
+        ? activeScan.copyWith(
+            relatedProfileId: driverProfile.id,
+            relatedProfileType: ProfileType.driver,
+            extractedData: {
+              ...?activeScan.extractedData,
+              'fullName': fullName,
+              'firstName': ?firstName,
+              'lastName': ?lastName,
+              'licenseNumber': licenseNumber,
+              'nationalId': nationalId,
+              'dateOfBirth': ?dateOfBirth,
+              'birthPlace': ?birthPlace,
+              'issueDate': ?issueDate,
+              'expiryDate': ?expiryDate,
+              'category': ?category,
+            },
+            updatedAt: now,
+          )
+        : null;
     final nextState = state.copyWith(
       currentUser: state.currentUser.copyWith(
         mainDriverProfileId: driverProfile.id,
         updatedAt: now,
       ),
       driverProfiles: _upsertDriverProfile(driverProfile),
+      activeScan: reviewedScan ?? state.activeScan,
+      scans: reviewedScan == null ? state.scans : _upsertScan(reviewedScan),
     );
 
     state = nextState;
-    updateDriverStep();
+    if (draft == null) {
+      return Future<void>.value();
+    }
+    final driverSnapshot = driverProfile.toJson();
+    final hasReviewedName =
+        reviewedPermit ||
+        (existing?.driverDocumentScanId != null &&
+            existing?.fullName == fullName);
+    final enteredName = !updateOfficialName && officialAddress == null
+        ? null
+        : const OfficialPartyForm().mergeConfirmedSources(
+            driver: {'fullName': fullName},
+          );
+    final officialPartyA = draft.officialForm.partyA
+        .mergeConfirmedSources(driver: driverSnapshot)
+        .copyWith(
+          driverAddress: officialAddress,
+          driverFullName: hasReviewedName
+              ? fullName
+              : enteredName?.driverFullName,
+          driverFirstName: hasReviewedName
+              ? driverProfile.firstName ?? ''
+              : enteredName?.driverFirstName,
+          driverLastName: hasReviewedName
+              ? driverProfile.lastName ?? ''
+              : enteredName?.driverLastName,
+          licenseIssueDate: reviewedPermit
+              ? driverProfile.licenseIssueDate
+              : driverProfile.licenseIssueDate ??
+                    draft.officialForm.partyA.licenseIssueDate,
+          licenseNumber: licenseNumber,
+        );
+    return _setActiveConstat(
+      draft.copyWith(
+        driverProfileId: driverProfile.id,
+        driverSnapshot: driverSnapshot,
+        officialForm: draft.officialForm.copyWith(partyA: officialPartyA),
+        isAutoFilled: true,
+        updatedAt: now,
+      ),
+    );
   }
 
   void updateVehicleStep() {
     final draft = state.activeConstat;
-    if (draft == null) return;
+    if (draft == null) {
+      return;
+    }
 
     final updated = draft.copyWith(
       vehicleProfileId: state.mainVehicleProfile?.id,
@@ -1010,14 +1865,23 @@ class AppSessionNotifier extends Notifier<AppSessionState> {
     _setActiveConstat(updated);
   }
 
-  void saveConstatVehicleDraft({
+  Future<void> saveConstatVehicleDraft({
     required String plateNumber,
     required String brand,
-    required String model,
+    required String manufacturerType,
     required String vin,
   }) {
     final now = DateTime.now();
-    final existing = state.mainVehicleProfile;
+    final draft = state.activeConstat;
+    final previousSnapshot = draft?.vehicleSnapshot;
+    final existing =
+        state.mainVehicleProfile ??
+        (previousSnapshot != null &&
+                previousSnapshot['userId'] == state.currentUser.id &&
+                previousSnapshot['id'] == draft?.vehicleProfileId &&
+                draft?.vehicleProfileId != null
+            ? VehicleProfile.fromJson(previousSnapshot)
+            : null);
     final vehicleProfile =
         (existing ??
                 VehicleProfile(
@@ -1032,7 +1896,6 @@ class AppSessionNotifier extends Notifier<AppSessionState> {
             .copyWith(
               plateNumber: plateNumber,
               brand: brand.isEmpty ? null : brand,
-              model: model.isEmpty ? null : model,
               vin: vin.isEmpty ? null : vin,
               isPrimary: true,
               verificationStatus: ProfileVerificationStatus.confirmed,
@@ -1048,21 +1911,65 @@ class AppSessionNotifier extends Notifier<AppSessionState> {
     );
 
     state = nextState;
-    updateVehicleStep();
+    if (draft == null) {
+      return Future<void>.value();
+    }
+    final vehicleSnapshot = vehicleProfile.toJson();
+    final officialPartyA = draft.officialForm.partyA
+        .mergeConfirmedSources(vehicle: vehicleSnapshot)
+        .copyWith(
+          plateNumber: plateNumber,
+          brand: brand,
+          vehicleTypeOrModel: manufacturerType,
+        );
+    return _setActiveConstat(
+      draft.copyWith(
+        vehicleProfileId: vehicleProfile.id,
+        vehicleSnapshot: vehicleSnapshot,
+        officialForm: draft.officialForm.copyWith(partyA: officialPartyA),
+        isAutoFilled: true,
+        updatedAt: now,
+      ),
+    );
   }
 
-  void saveConstatInsuranceDraft({
+  Future<void> saveConstatInsuranceDraft({
     required String insuranceNumber,
     required String companyName,
     required String policyHolderName,
     required String policyType,
+    String? insuredAddress,
+    String? insuredPhoneNumber,
+    String? startDate,
+    String? endDate,
     String partyBInsuranceNumber = '',
     String partyBCompanyName = '',
     String partyBPolicyHolderName = '',
     String partyBPolicyType = '',
+    String? partyBInsuredAddress,
+    String? partyBStartDate,
+    String? partyBEndDate,
   }) {
     final now = DateTime.now();
-    final existing = state.mainInsuranceProfile;
+    final draft = state.activeConstat;
+    final snapshot = draft?.partyAInsuranceSnapshot ?? draft?.insuranceSnapshot;
+    final captured = snapshot == null
+        ? null
+        : InsuranceProfile.fromJson(snapshot);
+    final existing =
+        captured != null &&
+            captured.id.isNotEmpty &&
+            captured.userId == state.currentUser.id &&
+            captured.contractNumber == insuranceNumber.trim()
+        ? captured
+        : state.mainInsuranceProfile;
+    final effectiveInsuredAddress = insuredAddress ?? existing?.insuredAddress;
+    final effectiveStartDate = startDate == null
+        ? existing?.startDate
+        : OcrDateParser.tryParse(startDate);
+    final effectiveEndDate = endDate == null
+        ? existing?.endDate
+        : OcrDateParser.tryParse(endDate);
     final insuranceProfile =
         (existing ??
                 InsuranceProfile(
@@ -1081,7 +1988,14 @@ class AppSessionNotifier extends Notifier<AppSessionState> {
               policyHolderName: policyHolderName.isEmpty
                   ? null
                   : policyHolderName,
+              insuredAddress: effectiveInsuredAddress,
+              startDate: effectiveStartDate,
+              endDate: effectiveEndDate,
               policyType: policyType.isEmpty ? null : policyType,
+              vehicleSerialNumber:
+                  existing?.contractNumber == insuranceNumber.trim()
+                  ? existing?.vehicleSerialNumber
+                  : null,
               isPrimary: true,
               verificationStatus: ProfileVerificationStatus.confirmed,
               updatedAt: now,
@@ -1096,12 +2010,13 @@ class AppSessionNotifier extends Notifier<AppSessionState> {
     );
 
     state = nextState;
-    updateVehicleStep(); // sets insuranceSnapshot from mainInsuranceProfile
 
     // Patch active constat with separate Party A / Party B snapshots
-    final draft = state.activeConstat;
     if (draft != null) {
+      final insuranceSnapshot = insuranceProfile.toJson();
       final partyASnap = <String, dynamic>{
+        ...?draft.partyAInsuranceSnapshot,
+        ...insuranceSnapshot,
         'insuranceNumber': insuranceNumber,
         'companyName': companyName,
         'policyHolderName': policyHolderName.isEmpty ? null : policyHolderName,
@@ -1109,10 +2024,22 @@ class AppSessionNotifier extends Notifier<AppSessionState> {
       };
 
       final trimmedPartyB = partyBInsuranceNumber.trim();
-      final partyBSnap = trimmedPartyB.isEmpty
+      final parsedPartyBStartDate = OcrDateParser.tryParse(partyBStartDate);
+      final parsedPartyBEndDate = OcrDateParser.tryParse(partyBEndDate);
+      final hasPartyB =
+          trimmedPartyB.isNotEmpty ||
+          partyBCompanyName.trim().isNotEmpty ||
+          partyBPolicyHolderName.trim().isNotEmpty ||
+          (partyBInsuredAddress?.trim().isNotEmpty ?? false) ||
+          (partyBStartDate?.trim().isNotEmpty ?? false) ||
+          (partyBEndDate?.trim().isNotEmpty ?? false) ||
+          partyBPolicyType.trim().isNotEmpty;
+      final partyBSnap = !hasPartyB
           ? null
           : <String, dynamic>{
+              ...?draft.partyBTargetInsuranceSnapshot,
               'insuranceNumber': trimmedPartyB,
+              'contractNumber': trimmedPartyB,
               'companyName': partyBCompanyName.isEmpty
                   ? null
                   : partyBCompanyName,
@@ -1120,20 +2047,76 @@ class AppSessionNotifier extends Notifier<AppSessionState> {
                   ? null
                   : partyBPolicyHolderName,
               'policyType': partyBPolicyType.isEmpty ? null : partyBPolicyType,
+              if (partyBInsuredAddress != null)
+                'insuredAddress': partyBInsuredAddress.trim().isEmpty
+                    ? null
+                    : partyBInsuredAddress.trim(),
+              if (partyBStartDate != null)
+                'startDate': parsedPartyBStartDate?.toIso8601String(),
+              if (partyBEndDate != null)
+                'endDate': parsedPartyBEndDate?.toIso8601String(),
             };
 
+      final insuredName = policyHolderName.trim().isEmpty
+          ? null
+          : const OfficialPartyForm().mergeConfirmedSources(
+              insurance: {'insuredFullName': policyHolderName},
+            );
+      final officialPartyA = draft.officialForm.partyA
+          .mergeConfirmedSources(
+            insurance: insuranceSnapshot,
+            confirmedInsuredPhoneNumber: state.currentUser.phoneNumber,
+          )
+          .copyWith(
+            insuredAddress: effectiveInsuredAddress ?? '',
+            insuredPhoneNumber: insuredPhoneNumber,
+            insuredFirstName: insuredName?.insuredFirstName,
+            insuredLastName: insuredName?.insuredLastName,
+            companyName: companyName.trim(),
+            insuranceNumber: insuranceNumber.trim(),
+            insuranceValidFrom: effectiveStartDate,
+            insuranceValidTo: effectiveEndDate,
+          );
+      final mergedOfficialPartyB = partyBSnap == null
+          ? draft.officialForm.partyB
+          : draft.officialForm.partyB.mergeConfirmedSources(
+              insurance: partyBSnap,
+            );
+      final officialPartyB = mergedOfficialPartyB.copyWith(
+        insuredAddress: partyBInsuredAddress == null
+            ? mergedOfficialPartyB.insuredAddress
+            : partyBInsuredAddress.trim(),
+        companyName: partyBCompanyName.trim(),
+        insuranceNumber: trimmedPartyB,
+        insuranceValidFrom: partyBStartDate == null
+            ? mergedOfficialPartyB.insuranceValidFrom
+            : parsedPartyBStartDate,
+        insuranceValidTo: partyBEndDate == null
+            ? mergedOfficialPartyB.insuranceValidTo
+            : parsedPartyBEndDate,
+      );
       final updated = draft.copyWith(
+        insuranceProfileId: insuranceProfile.id,
+        insuranceSnapshot: insuranceSnapshot,
         partyAInsuranceSnapshot: partyASnap,
         partyBTargetInsuranceSnapshot: partyBSnap,
+        officialForm: draft.officialForm.copyWith(
+          partyA: officialPartyA,
+          partyB: officialPartyB,
+        ),
+        isAutoFilled: true,
         updatedAt: DateTime.now(),
       );
-      _setActiveConstat(updated);
+      return _setActiveConstat(updated);
     }
+    return Future<void>.value();
   }
 
   void updateDamageStep() {
     final draft = state.activeConstat;
-    if (draft == null) return;
+    if (draft == null) {
+      return;
+    }
 
     final photoIds = <String>[
       ...draft.photoScanIds,
@@ -1155,7 +2138,9 @@ class AppSessionNotifier extends Notifier<AppSessionState> {
     _setActiveConstat(updated);
   }
 
-  void recordDamagePhotoEvidence({
+  Future<void> _evidenceCaptureTail = Future<void>.value();
+
+  Future<DocumentScan> recordDamagePhotoEvidence({
     required String label,
     required String source,
     required String localFilePath,
@@ -1165,544 +2150,284 @@ class AppSessionNotifier extends Notifier<AppSessionState> {
     required String scanNote,
     required String evidenceNote,
     double? confidenceScore,
-  }) {
-    final now = DateTime.now();
-    final scan = DocumentScan(
-      id: _id('damage_photo'),
-      userId: state.currentUser.id,
-      scanType: DocumentScanType.vehiclePhoto,
-      status: DocumentScanStatus.completed,
-      source: source,
-      fileUrl: annotatedImageUrl,
-      localFilePath: localFilePath,
-      thumbnailUrl: annotatedImageUrl,
-      extractedData: <String, dynamic>{
-        'label': label,
-        'damageDetected': damageDetected,
-        ...extractedData,
-      },
-      confidenceScore: confidenceScore,
-      qualityScore: confidenceScore,
-      notes: scanNote,
-      processedAt: now,
-      createdAt: now,
-      updatedAt: now,
-    );
-
-    final draft = state.activeConstat;
-    state = state.copyWith(activeScan: scan, scans: _upsertScan(scan));
-
-    // Upload photo to Firebase Storage and save scan to Firestore
-    _uploadAndPersistScan(scan, localFilePath);
-
-    if (draft == null) return;
-
-    final photoIds = _mergeUnique(draft.photoScanIds, <String>[scan.id]);
-    final supportingIds = _mergeUnique(
-      draft.supportingDocumentScanIds,
-      <String>[scan.id],
-    );
-
-    final updated = draft.copyWith(
-      photoScanIds: photoIds,
-      supportingDocumentScanIds: supportingIds,
-      notes: _composeDamageNote(draft.notes, evidenceNote),
-      updatedAt: now,
-    );
-
-    _setActiveConstat(updated);
-  }
-
-  Future<void> _uploadAndPersistScan(
-    DocumentScan scan,
-    String localFilePath,
-  ) async {
+    String? scanId,
+    String? expectedOwnerUid,
+    String? expectedConstatId,
+    bool publishOriginal = false,
+  }) async {
+    final captureUid = state.currentUser.id;
+    final captureConstatId = state.activeConstat?.id;
+    final captureCorrectionId = activeCorrectionRequestId;
+    final previousCapture = _evidenceCaptureTail;
+    final completion = Completer<void>();
+    _evidenceCaptureTail = completion.future;
+    await previousCapture;
     try {
-      // Upload photo to Firebase Storage
-      final downloadUrl = await _uploadPhotoToStorage(
-        userId: scan.userId,
-        scanId: scan.id,
-        localFilePath: localFilePath,
+      final draft = state.activeConstat;
+      final uid = state.currentUser.id;
+      if (draft == null ||
+          draft.status != ConstatStatus.draft ||
+          uid != captureUid ||
+          draft.id != captureConstatId ||
+          draft.userId != uid ||
+          uid.isEmpty ||
+          (state.correctionSessionConstat != null &&
+              (captureCorrectionId == null ||
+                  activeCorrectionRequestId != captureCorrectionId ||
+                  !_hasCanonicalStatus(
+                    state.correctionSessionConstat!,
+                    CanonicalBusinessStatus.correctionRequestedByPartyB,
+                  ))) ||
+          (expectedOwnerUid != null && expectedOwnerUid != uid) ||
+          (expectedConstatId != null && expectedConstatId != draft.id)) {
+        throw StateError('Photo capture session changed');
+      }
+      final id = scanId ?? _id('damage_photo');
+      final generation = _hydrationGen.current;
+      bool current() =>
+          state.currentUser.id == uid &&
+          state.activeConstat?.id == draft.id &&
+          state.activeConstat?.status == ConstatStatus.draft &&
+          activeCorrectionRequestId == captureCorrectionId &&
+          (captureCorrectionId != null ||
+              state.correctionSessionConstat == null) &&
+          _hydrationGen.current == generation;
+      final previous = state.scans
+          .where((item) => item.id == id && item.userId == uid)
+          .firstOrNull;
+      if (scanId != null &&
+          (previous == null || !draft.photoScanIds.contains(id))) {
+        throw StateError('Photo no longer belongs to this draft');
+      }
+      if (LocalBackendConfig.enabled &&
+          previous?.evidence != null &&
+          previous?.localFilePath != localFilePath) {
+        throw StateError(
+          'Une preuve publiee est immutable. Ajoutez une nouvelle photo avec un nouvel identifiant.',
+        );
+      }
+      final drafts = ref.read(localDraftServiceProvider);
+      final cacheKey = captureCorrectionId == null
+          ? uid
+          : _correctionDraftKey(draft, captureCorrectionId);
+      final durablePath = previous?.evidence != null
+          ? localFilePath
+          : await drafts.files.preserve(
+              userId: cacheKey,
+              constatId: draft.id,
+              scanId: id,
+              sourcePath: localFilePath,
+            );
+      if (!current()) {
+        throw StateError('Photo capture session changed');
+      }
+      final now = DateTime.now();
+      final scan = DocumentScan(
+        id: id,
+        userId: uid,
+        scanType: DocumentScanType.vehiclePhoto,
+        status: DocumentScanStatus.completed,
+        source: source,
+        localFilePath: durablePath,
+        evidence: previous?.evidence,
+        uploadStatus: previous?.uploadStatus ?? DocumentUploadStatus.local,
+        extractedData: <String, dynamic>{
+          'label': label,
+          'damageDetected': damageDetected,
+          ...extractedData,
+          'annotatedImageUrl': ?annotatedImageUrl,
+        },
+        confidenceScore: confidenceScore,
+        qualityScore: confidenceScore,
+        notes: scanNote,
+        processedAt: now,
+        createdAt: previous?.createdAt ?? now,
+        updatedAt: now,
       );
 
-      // Update scan with download URL if upload succeeded
-      if (downloadUrl != null) {
-        final updatedScan = scan.copyWith(
-          fileUrl: downloadUrl,
-          thumbnailUrl: downloadUrl,
-          updatedAt: DateTime.now(),
-        );
+      final currentDraft = state.activeConstat!;
+      final photoIds = _mergeUnique(currentDraft.photoScanIds, <String>[
+        scan.id,
+      ]);
+      final supportingIds = _mergeUnique(
+        currentDraft.supportingDocumentScanIds,
+        <String>[scan.id],
+      );
 
-        // Update local state
-        state = state.copyWith(
-          scans: _upsertScan(updatedScan),
-          activeScan: state.activeScan?.id == scan.id
-              ? updatedScan
-              : state.activeScan,
-        );
+      final updated = currentDraft.copyWith(
+        photoScanIds: photoIds,
+        supportingDocumentScanIds: supportingIds,
+        notes: _composeDamageNote(currentDraft.notes, evidenceNote),
+        updatedAt: now,
+      );
 
-        // Save updated scan to Firestore
-        await _saveScanToFirestore(updatedScan);
-      } else {
-        // Upload failed, save scan with local path only
-        await _saveScanToFirestore(scan);
+      final scans = _upsertScan(scan);
+      await drafts.saveDraft(
+        userId: cacheKey,
+        constat: updated,
+        scans: scans
+            .where(
+              (s) =>
+                  s.userId == uid &&
+                  (updated.photoScanIds.contains(s.id) ||
+                      updated.supportingDocumentScanIds.contains(s.id)),
+            )
+            .toList(),
+        clientRequestId: drafts.getDraft(cacheKey)?.constat.id == updated.id
+            ? drafts.getDraft(cacheKey)?.clientRequestId
+            : updated.id,
+      );
+      if (!current()) {
+        throw StateError('Photo capture session changed');
       }
-    } catch (e) {
-      debugPrint('Error in _uploadAndPersistScan: $e');
-      // Still try to save scan metadata even if upload failed
-      await _saveScanToFirestore(scan);
-    }
-  }
-
-  /// Update user profile insurance number with Firestore lookup management
-  /// Returns true if update succeeded, false if insurance number is already taken
-  Future<bool> updateProfileInsuranceNumber(String newInsuranceNumber) async {
-    final authUser = FirebaseAuth.instance.currentUser;
-    if (authUser == null) {
-      debugPrint('Cannot update insurance number: no authenticated user');
-      return false;
-    }
-
-    final uid = authUser.uid;
-    final trimmedNumber = newInsuranceNumber.trim();
-
-    if (trimmedNumber.isEmpty) {
-      debugPrint('Cannot update insurance number: empty value');
-      return false;
-    }
-
-    try {
-      final currentUser = state.currentUser;
-      final oldInsuranceNumber = currentUser.insuranceNumber;
-
-      // Check if new insurance number is already registered to another user
-      final insuranceLookupDoc = await FirebaseFirestore.instance
-          .collection('insurance_users')
-          .doc(trimmedNumber)
-          .get();
-
-      if (insuranceLookupDoc.exists) {
-        final existingUid = insuranceLookupDoc.data()?['uid'] as String?;
-        if (existingUid != null && existingUid != uid) {
-          debugPrint(
-            'Insurance number $trimmedNumber is already registered to another user',
+      state = state.copyWith(activeScan: scan, scans: scans);
+      if (captureCorrectionId == null) {
+        await _setActiveConstat(updated);
+        if (LocalBackendConfig.enabled &&
+            publishOriginal &&
+            previous?.evidence == null) {
+          if (!current()) throw StateError('Photo capture session changed');
+          final uploaded = await ref
+              .read(constatEvidenceServiceProvider)
+              .upload(
+                constatId: updated.id,
+                scan: scan,
+                position: photoIds.indexOf(scan.id),
+              );
+          if (!current()) throw StateError('Photo capture session changed');
+          state = state.copyWith(
+            activeScan: uploaded,
+            scans: _upsertScan(uploaded),
           );
-          return false;
+          await _persistEditableDraftLocally(state.activeConstat!);
+          return uploaded;
         }
-      }
-
-      // Update user profile document
-      await FirebaseFirestore.instance.collection('users').doc(uid).set({
-        'insuranceNumber': trimmedNumber,
-      }, SetOptions(merge: true));
-
-      // Create/update new insurance_users lookup
-      final fullName = currentUser.fullName ?? '';
-      final email = currentUser.email;
-      final phone = currentUser.phoneNumber ?? '';
-
-      final Object createdAtValue;
-      if (insuranceLookupDoc.exists) {
-        createdAtValue =
-            insuranceLookupDoc.data()?['createdAt'] ??
-            FieldValue.serverTimestamp();
       } else {
-        createdAtValue = FieldValue.serverTimestamp();
+        state = state.copyWith(activeConstat: updated);
       }
-
-      await FirebaseFirestore.instance
-          .collection('insurance_users')
-          .doc(trimmedNumber)
-          .set({
-            'uid': uid,
-            'fullName': fullName,
-            'email': email,
-            'phone': phone,
-            'createdAt': createdAtValue,
-            'updatedAt': FieldValue.serverTimestamp(),
-          });
-
-      // Delete old insurance_users lookup if it belongs to current user
-      if (oldInsuranceNumber != null &&
-          oldInsuranceNumber.isNotEmpty &&
-          oldInsuranceNumber != trimmedNumber) {
-        final oldLookupDoc = await FirebaseFirestore.instance
-            .collection('insurance_users')
-            .doc(oldInsuranceNumber)
-            .get();
-
-        if (oldLookupDoc.exists) {
-          final oldUid = oldLookupDoc.data()?['uid'] as String?;
-          if (oldUid == uid) {
-            await FirebaseFirestore.instance
-                .collection('insurance_users')
-                .doc(oldInsuranceNumber)
-                .delete();
-            debugPrint('Deleted old insurance lookup: $oldInsuranceNumber');
-          }
-        }
-      }
-
-      // Update local state
-      state = state.copyWith(
-        currentUser: currentUser.copyWith(
-          insuranceNumber: trimmedNumber,
-          updatedAt: DateTime.now(),
-        ),
-      );
-
-      debugPrint('Successfully updated insurance number to: $trimmedNumber');
-      return true;
-    } catch (e) {
-      debugPrint('Error updating insurance number: $e');
-      return false;
+      return scan;
+    } finally {
+      completion.complete();
     }
   }
 
-  void saveDamageDraft({required String evidenceNote}) {
+  Future<void> saveDamageDraft({required String evidenceNote}) async {
     final draft = state.activeConstat;
-    if (draft == null) return;
-
-    final photoIds = <String>[
-      ...draft.photoScanIds,
-      if (state.activeScan != null &&
-          !draft.photoScanIds.contains(state.activeScan!.id))
-        state.activeScan!.id,
-    ];
+    if (draft == null) {
+      return;
+    }
 
     final updated = draft.copyWith(
-      photoScanIds: photoIds,
-      supportingDocumentScanIds: _mergeUnique(
-        draft.supportingDocumentScanIds,
-        photoIds,
-      ),
       notes: _composeDamageNote(draft.notes, evidenceNote),
       updatedAt: DateTime.now(),
     );
 
-    _setActiveConstat(updated);
+    await _setActiveConstat(updated);
+  }
+
+  Future<void> saveReconstructionDraft({
+    required String ownerUid,
+    required String constatId,
+    required ReconstructionScene scene,
+    bool validate = false,
+  }) {
+    final draft = state.activeConstat;
+    if (ownerUid.isEmpty ||
+        ownerUid != state.currentUser.id ||
+        draft == null ||
+        draft.userId != ownerUid ||
+        draft.id != constatId ||
+        draft.status != ConstatStatus.draft) {
+      throw StateError('La session du brouillon a changé.');
+    }
+
+    var form = draft.officialForm;
+    final localScene = ReconstructionScene(
+      elements: scene.elements,
+      impactA: scene.impactA,
+      validated: validate,
+    );
+    if (validate) {
+      final error = localScene.validationError(
+        withThirdParty: form.hasThirdParty,
+      );
+      if (error != null) throw StateError(error);
+      final sketch = officialSketch(localScene);
+      if (sketch.length > maxOfficialSketchPoints) {
+        throw StateError(
+          'La scène est trop détaillée. Retirez quelques éléments.',
+        );
+      }
+      form = form.copyWith(
+        sketch: sketch,
+        partyA: form.partyA.copyWith(
+          initialImpact: officialImpactPoint(localScene.impactA!),
+          signature: const [],
+        ),
+      );
+    }
+    _confirmedSubmissionSnapshot = null;
+    return _setActiveConstat(
+      draft.copyWith(
+        officialForm: form.copyWith(reconstruction: localScene),
+        updatedAt: DateTime.now(),
+      ),
+      synchronize: validate,
+    );
+  }
+
+  Future<void> saveOfficialForm(OfficialConstatForm form) {
+    final draft = state.activeConstat;
+    if (draft == null) {
+      return Future<void>.value();
+    }
+    final partyA = form.partyA.mergeConfirmedSources(
+      driver: draft.driverSnapshot,
+      vehicle: draft.vehicleSnapshot,
+      insurance: draft.partyAInsuranceSnapshot ?? draft.insuranceSnapshot,
+      confirmedInsuredPhoneNumber: state.currentUser.phoneNumber,
+    );
+    return _setActiveConstat(
+      draft.copyWith(
+        officialForm: form.copyWith(partyA: partyA),
+        updatedAt: DateTime.now(),
+      ),
+    );
   }
 
   void saveSignatureDraft({
     required String signerName,
     required bool confirmed,
+    List<FormPoint> signature = const [],
   }) {
     final draft = state.activeConstat;
-    if (draft == null) return;
+    if (draft == null) {
+      return;
+    }
 
     final confirmationNote = confirmed
         ? 'Confirmed by ${signerName.isEmpty ? state.currentUser.fullName ?? 'current user' : signerName}.'
         : 'Confirmation pending.';
+    final previousNotes = draft.notes ?? 'Draft prepared for submission.';
 
     final updated = draft.copyWith(
-      notes:
-          '${draft.notes ?? 'Draft prepared for submission.'} $confirmationNote',
+      officialForm: draft.officialForm.copyWith(
+        partyA: draft.officialForm.partyA.copyWith(signature: signature),
+      ),
+      notes: previousNotes.endsWith(confirmationNote)
+          ? previousNotes
+          : '$previousNotes $confirmationNote',
       updatedAt: DateTime.now(),
     );
 
+    _confirmedSubmissionSnapshot = confirmed && signerName.trim().isNotEmpty
+        ? jsonEncode(updated.toJson())
+        : null;
     _setActiveConstat(updated);
   }
 
-  void submitConstat() {
-    final draft = state.activeConstat;
-    if (draft == null) return;
-
-    // Validate Party A insurance number is present
-    final insuranceNumber =
-        _stringOrNull(draft.partyAInsuranceSnapshot?['insuranceNumber']) ??
-        _stringOrNull(draft.insuranceSnapshot?['insuranceNumber']);
-    if (insuranceNumber == null) {
-      debugPrint('Cannot submit constat: Party A insurance number is required');
-      return;
-    }
-
-    final now = DateTime.now();
-    final submitted = draft.copyWith(
-      status: ConstatStatus.submitted,
-      submittedAt: now,
-      updatedAt: now,
-    );
-
-    state = state.copyWith(
-      activeConstat: submitted,
-      constats: _upsertConstat(submitted),
-    );
-
-    // Save to Firestore asynchronously
-    _saveConstatToFirestore(submitted);
-
-    // Create approval request if possible
-    createApprovalRequestIfPossible(submitted);
-  }
-
-  /// Create approval request for the other party identified by insurance number.
-  Future<void> createApprovalRequestIfPossible(Constat constat) async {
-    debugPrint(
-      '[Approval] createApprovalRequestIfPossible START — constat: ${constat.id}',
-    );
-
-    // Use partyBTargetInsuranceSnapshot (correct path); fall back to
-    // insuranceSnapshot only for old constats that pre-date this field.
-    final insuranceNumber =
-        _stringOrNull(
-          constat.partyBTargetInsuranceSnapshot?['insuranceNumber'],
-        ) ??
-        _stringOrNull(constat.insuranceSnapshot?['insuranceNumber']);
-
-    debugPrint('[Approval] Target insurance number: $insuranceNumber');
-
-    if (insuranceNumber == null) {
-      debugPrint('[Approval] No Party B insurance number found — skipping');
-      return;
-    }
-
-    final currentUserId = state.currentUser.id;
-
-    if (state.currentUser.insuranceNumber == insuranceNumber) {
-      debugPrint(
-        '[Approval] Insurance number belongs to current user — skipping',
-      );
-      return;
-    }
-
-    // Phase 1: Resolve target user uid.
-    // Fast path  → insurance_users/{insuranceNumber} (set up via profile settings).
-    // Fallback   → query users collection directly on the insuranceNumber field
-    //              for users who have the number saved but never ran the profile
-    //              registration flow that populates insurance_users.
-    // If neither path resolves a uid, the approval fields are still written to
-    // Firestore (so the insurance number is persisted) but no notification is
-    // created and approvalRequestedToUid remains null.
-    String? targetUid;
-    try {
-      debugPrint('[Approval] Looking up insurance_users/$insuranceNumber ...');
-      final lookupDoc = await FirebaseFirestore.instance
-          .collection('insurance_users')
-          .doc(insuranceNumber)
-          .get();
-
-      if (lookupDoc.exists) {
-        final uid = lookupDoc.data()?['uid'] as String?;
-        if (uid != null && uid.isNotEmpty) {
-          if (uid == currentUserId) {
-            debugPrint('[Approval] Target uid is current user — skipping');
-            return;
-          }
-          targetUid = uid;
-          debugPrint(
-            '[Approval] Target uid resolved via insurance_users: $targetUid',
-          );
-        }
-      }
-
-      if (targetUid == null) {
-        // Fallback: scan the users collection for a document whose
-        // insuranceNumber field matches the Party B insurance number.
-        debugPrint(
-          '[Approval] insurance_users miss — scanning users collection '
-          'for insuranceNumber=$insuranceNumber',
-        );
-        final usersQuery = await FirebaseFirestore.instance
-            .collection('users')
-            .where('insuranceNumber', isEqualTo: insuranceNumber)
-            .limit(1)
-            .get();
-
-        if (usersQuery.docs.isNotEmpty) {
-          final uid = usersQuery.docs.first.id;
-          if (uid == currentUserId) {
-            debugPrint(
-              '[Approval] users-collection match is current user — skipping',
-            );
-            return;
-          }
-          targetUid = uid;
-          debugPrint(
-            '[Approval] Target uid resolved via users collection: $targetUid',
-          );
-        } else {
-          debugPrint(
-            '[Approval] No matching user found for insurance number: '
-            '$insuranceNumber — approvalRequestedToInsuranceNumber will be '
-            'stored, approvalRequestedToUid will remain null',
-          );
-        }
-      }
-    } catch (e) {
-      debugPrint('[Approval] Error resolving target uid: $e — continuing with null uid');
-      // Continue with null targetUid: approval fields still get written below.
-    }
-
-    // Phase 2: Update constat with approval fields and persist.
-    final now = DateTime.now();
-
-    // Build a compact snapshot of photo scans so Party B can view damage photos
-    // and cost estimation directly from the constat document — without needing
-    // cross-user access to the owner's scans subcollection.
-    final rawSnapshot = constat.photoScanIds
-        .map((id) => state.scans.where((s) => s.id == id).firstOrNull)
-        .whereType<DocumentScan>()
-        .map(
-          (scan) => <String, dynamic>{
-            'id': scan.id,
-            'userId': scan.userId,
-            'scanType': scan.scanType.value,
-            'status': scan.status.value,
-            'source': scan.source,
-            'fileUrl': scan.fileUrl,
-            'thumbnailUrl': scan.thumbnailUrl,
-            'extractedData': scan.extractedData,
-            'createdAt': scan.createdAt.toIso8601String(),
-            'updatedAt': scan.updatedAt.toIso8601String(),
-          },
-        )
-        .toList();
-
-    final updatedConstat = constat.copyWith(
-      approvalStatus: 'pending',
-      approvalRequestedToUid: targetUid,
-      approvalRequestedToInsuranceNumber: insuranceNumber,
-      approvalRequestedAt: now,
-      updatedAt: now,
-      photoScansSnapshot: rawSnapshot.isEmpty ? null : rawSnapshot,
-    );
-
-    state = state.copyWith(
-      activeConstat: state.activeConstat?.id == updatedConstat.id
-          ? updatedConstat
-          : state.activeConstat,
-      constats: _upsertConstat(updatedConstat),
-    );
-
-    try {
-      await _saveConstatToFirestore(updatedConstat);
-      debugPrint(
-        '[Approval] Approval fields written to Firestore — constat ${constat.id} → user $targetUid',
-      );
-    } catch (e) {
-      debugPrint('[Approval] Error saving approval fields: $e');
-      // Local state already updated; Firestore will sync on next save.
-    }
-
-    // Phase 3: Notify target user — only when a uid was resolved.
-    // Isolated so a Firestore rules failure here never rolls back the
-    // approval-request write that already succeeded in Phase 2.
-    if (targetUid != null) {
-      await _createApprovalNotification(
-        constatId: constat.id,
-        targetUid: targetUid,
-        ownerUid: constat.userId,
-      );
-    }
-  }
-
-  /// Write a constat-request notification to [targetUid]'s subcollection.
-  ///
-  /// Path: users/{targetUid}/notifications/notif_{constatId}
-  ///
-  /// [ownerUid] is Party A's uid, stored so Party B can navigate to
-  /// users/{ownerUid}/constats/{constatId} from the notification tap.
-  ///
-  /// Uses a deterministic document ID (`notif_{constatId}`) so retries are
-  /// idempotent. First write = Firestore `create` (needs `allow create: if
-  /// request.auth != null`). Subsequent writes on an existing doc = Firestore
-  /// `update` — typically denied, which is the expected backfill behavior
-  /// (notification was already delivered).
-  ///
-  /// Errors are typed: FirebaseException.permission-denied is distinguished
-  /// from other failures. createdAt is ISO-8601 for [dateTimeFromJson].
-  Future<void> _createApprovalNotification({
-    required String constatId,
-    required String targetUid,
-    required String ownerUid,
-  }) async {
-    if (targetUid.isEmpty || constatId.isEmpty) {
-      debugPrint(
-        '[Notif] Skipping — targetUid or constatId is empty '
-        '(targetUid="$targetUid", constatId="$constatId")',
-      );
-      return;
-    }
-
-    // Deterministic ID — prevents duplicate notifications across retries
-    // without needing a cross-user read (which Firestore rules block).
-    final notificationId = 'notif_$constatId';
-
-    debugPrint(
-      '[Notif] Writing users/$targetUid/notifications/$notificationId '
-      '(constatId=$constatId ownerUid=$ownerUid)',
-    );
-
-    try {
-      await FirebaseFirestore.instance
-          .collection('users')
-          .doc(targetUid)
-          .collection('notifications')
-          .doc(notificationId)
-          .set({
-            'id': notificationId,
-            'userId': targetUid,
-            'type': 'constat_request',
-            'title': 'New constat request',
-            'body': 'A constat is waiting for your review.',
-            'constatId': constatId,
-            'ownerUid': ownerUid,
-            'read': false,
-            'createdAt': DateTime.now().toIso8601String(),
-          }, SetOptions(merge: true));
-
-      debugPrint(
-        '[Notif] SUCCESS — $notificationId written for user $targetUid '
-        '(constat=$constatId owner=$ownerUid)',
-      );
-    } on FirebaseException catch (e) {
-      if (e.code == 'permission-denied') {
-        // Permission denied means the Firestore rule blocked the write.
-        // Required rule (must allow both create and update for cross-user):
-        //   match /users/{userId}/notifications/{notifId} {
-        //     allow create, update: if request.auth != null;
-        //   }
-        debugPrint(
-          '[Notif] PERMISSION_DENIED — $notificationId for user $targetUid. '
-          'Check Firestore rules: allow create, update must be set for '
-          'users/{userId}/notifications/{notifId}.',
-        );
-      } else {
-        debugPrint(
-          '[Notif] FirebaseException [${e.code}] writing $notificationId '
-          'for user $targetUid: ${e.message}',
-        );
-      }
-    } catch (e) {
-      debugPrint(
-        '[Notif] Unexpected error writing $notificationId for user $targetUid: $e',
-      );
-    }
-  }
-
-  /// Backfill helper: ensures each locally-known constat with
-  /// approvalStatus == "pending" has a notification in the target user's
-  /// subcollection. Safe to call on every session load — the deterministic
-  /// document ID inside [_createApprovalNotification] prevents double-writes.
-  Future<void> _ensureNotificationsForPendingConstats() async {
-    final pending = state.constats.where(
-      (c) =>
-          c.approvalStatus == 'pending' &&
-          c.approvalRequestedToUid != null &&
-          c.approvalRequestedToUid!.isNotEmpty,
-    );
-    for (final constat in pending) {
-      await _createApprovalNotification(
-        constatId: constat.id,
-        targetUid: constat.approvalRequestedToUid!,
-        ownerUid: constat.userId,
-      );
-    }
-  }
-
-  /// Fetch a constat owned by [ownerUid] and inject it into local state so
-  /// that [getConstatById] can find it and existing save/respond methods work
-  /// without modification.
+  /// Fetch a constat owned by [ownerUid] into isolated review state so that
+  /// [getConstatById] can resolve it without adding it to normal history.
   ///
   /// Safe to call repeatedly — skips the Firestore fetch if the constat is
   /// already in state.
@@ -1713,9 +2438,26 @@ class AppSessionNotifier extends Notifier<AppSessionState> {
     String ownerUid,
     String constatId,
   ) async {
-    if (state.constats.any((c) => c.id == constatId)) {
-      debugPrint(
-        '[CrossUser] Constat $constatId already in state — skipping fetch',
+    final uid = state.currentUser.id;
+    final gen = _hydrationGen.current;
+    if (uid.isEmpty || ownerUid.isEmpty || ownerUid == uid) {
+      return;
+    }
+
+    if (LocalBackendConfig.enabled) {
+      final raw = await ref
+          .read(localBackendProvider)
+          .partyView(ownerUid, constatId);
+      if (!_hydrationGen.isCurrent(uid: uid, generation: gen)) {
+        return;
+      }
+      final constat = decodeDraft(raw, ownerUid);
+      if (constat.id != constatId || constat.approvalRequestedToUid != uid) {
+        return;
+      }
+      state = state.copyWith(
+        crossUserReviewConstat: constat,
+        crossUserReviewOwnerUid: ownerUid,
       );
       return;
     }
@@ -1723,12 +2465,21 @@ class AppSessionNotifier extends Notifier<AppSessionState> {
     debugPrint('[CrossUser] Fetching users/$ownerUid/constats/$constatId ...');
 
     try {
-      final doc = await FirebaseFirestore.instance
+      final doc = await ref
+          .read(appSessionFirestoreProvider)
           .collection('users')
           .doc(ownerUid)
           .collection('constats')
           .doc(constatId)
-          .get();
+          .get(const GetOptions(source: Source.server))
+          .timeout(const Duration(seconds: 10));
+
+      if (!_hydrationGen.isCurrent(uid: uid, generation: gen)) {
+        debugPrint(
+          '[CrossUser] Account switch detected, aborting cross-user load.',
+        );
+        return;
+      }
 
       if (!doc.exists) {
         debugPrint(
@@ -1738,9 +2489,20 @@ class AppSessionNotifier extends Notifier<AppSessionState> {
       }
 
       final constat = Constat.fromJson(doc.data()!);
-      state = state.copyWith(constats: _upsertConstat(constat));
+      if (constat.id != constatId ||
+          constat.userId != ownerUid ||
+          constat.approvalRequestedToUid != uid) {
+        debugPrint(
+          '[CrossUser] Rejected mismatched or unauthorized constat $constatId',
+        );
+        return;
+      }
+      state = state.copyWith(
+        crossUserReviewConstat: constat,
+        crossUserReviewOwnerUid: ownerUid,
+      );
       debugPrint(
-        '[CrossUser] Loaded constat $constatId (owner $ownerUid) into state',
+        '[CrossUser] Loaded constat $constatId (owner $ownerUid) into isolated review state',
       );
     } catch (e) {
       debugPrint('[CrossUser] Error loading constat $constatId: $e');
@@ -1748,81 +2510,682 @@ class AppSessionNotifier extends Notifier<AppSessionState> {
     }
   }
 
-  /// Respond to a constat approval request (accept or reject)
-  Future<bool> respondToConstatApproval({
-    required String constatId,
-    required bool accepted,
-  }) async {
-    final currentUserId = state.currentUser.id;
+  void clearCrossUserReviewState() {
+    state = state.copyWith(
+      crossUserReviewConstat: null,
+      crossUserReviewOwnerUid: null,
+    );
+  }
 
-    try {
-      // Find the constat
-      final constat = getConstatById(constatId);
-      if (constat == null) {
-        debugPrint('Constat not found: $constatId');
-        return false;
+  void cancelCorrectionSession() {
+    final hadPausedDraft = state.pausedDraftConstat != null;
+    state = state.copyWith(
+      correctionSessionConstat: null,
+      activeConstat: state.pausedDraftConstat,
+      scans: hadPausedDraft ? state.pausedDraftScans : state.scans,
+      pausedDraftConstat: null,
+      pausedDraftScans: const [],
+    );
+  }
+
+  void startCorrectionSession(Constat constat) {
+    _confirmedSubmissionSnapshot = null;
+    final requestId = inspectCorrectionHistory(
+      constat.partyBCorrectionRequests?.map((r) => r.toJson()).toList() ??
+          const [],
+    ).activeRequestId;
+    final cached = requestId == null
+        ? null
+        : ref
+              .read(localDraftServiceProvider)
+              .getDraft(_correctionDraftKey(constat, requestId));
+    final recovered =
+        cached?.constat.id == constat.id &&
+            cached?.constat.userId == constat.userId
+        ? cached
+        : null;
+    state = state.copyWith(
+      correctionSessionConstat: constat,
+      activeConstat: (recovered?.constat ?? constat).copyWith(
+        status: ConstatStatus.draft,
+        officialForm: (recovered?.constat ?? constat).officialForm.copyWith(
+          partyA: (recovered?.constat ?? constat).officialForm.partyA.copyWith(
+            signature: const [],
+          ),
+        ),
+        partyBCorrectionRequests: constat.partyBCorrectionRequests,
+      ),
+      pausedDraftConstat: state.activeConstat,
+      pausedDraftScans: state.scans,
+      scans: recovered?.scans ?? state.scans,
+    );
+  }
+
+  /// Refresh workflow decisions without replacing an editable local draft.
+  Future<void> refreshOwnedConstatForReview(String constatId) async {
+    final uid = state.currentUser.id;
+    final generation = _hydrationGen.current;
+    if (uid.isEmpty) {
+      return;
+    }
+    final active = state.activeConstat;
+    if (active?.id == constatId &&
+        active?.userId == uid &&
+        active?.status == ConstatStatus.draft) {
+      return;
+    }
+    if (state.constats.any(
+      (c) =>
+          c.id == constatId &&
+          c.userId == uid &&
+          c.status == ConstatStatus.draft,
+    )) {
+      return;
+    }
+    return _reviewRefreshFlight.run('$uid/$generation/$constatId', () async {
+      final result = await ref
+          .read(constatRemotePersistenceProvider)
+          .lookupConstat(ownerUid: uid, constatId: constatId)
+          .timeout(const Duration(seconds: 10));
+      if (!_isHydrationCurrent(uid, generation)) {
+        return;
       }
-
-      // Verify current user is the requested approver
-      if (constat.approvalRequestedToUid != currentUserId) {
-        debugPrint('Current user is not the requested approver');
-        return false;
+      final remote = result.constat;
+      if (remote == null ||
+          remote.id != constatId ||
+          remote.userId != uid ||
+          result.state != RemoteConstatState.submitted) {
+        return;
       }
-
-      // Verify status is pending
-      if (constat.approvalStatus != 'pending') {
-        debugPrint('Constat approval status is not pending');
-        return false;
-      }
-
-      // If accepting, verify Party B info is complete
-      if (accepted && !isPartyBInfoComplete(constat)) {
-        debugPrint('Cannot accept: Party B information is not complete');
-        return false;
-      }
-
-      final now = DateTime.now();
-      final response = accepted ? 'accepted' : 'rejected';
-      final newStatus = accepted ? 'accepted' : 'rejected';
-
-      // Update constat
-      final updatedConstat = constat.copyWith(
-        approvalStatus: newStatus,
-        approvalResponse: response,
-        approvalRespondedAt: now,
-        updatedAt: now,
+      final currentActive = state.activeConstat;
+      state = state.copyWith(
+        constats: _upsertConstat(remote),
+        activeConstat:
+            currentActive?.id == constatId &&
+                currentActive?.userId == uid &&
+                currentActive?.status == ConstatStatus.submitted &&
+                state.correctionSessionConstat?.id != constatId
+            ? remote
+            : currentActive,
       );
+    });
+  }
 
-      // Update local state
-      state = state.copyWith(constats: _upsertConstat(updatedConstat));
+  String _correctionDraftKey(Constat constat, String requestId) =>
+      'correction:${constat.userId}:${constat.id}:$requestId';
 
-      // Save to Firestore
+  Future<bool> _prepareCorrectionEvidence(
+    Constat active,
+    Constat session,
+    String requestId,
+    bool Function() current,
+  ) async {
+    final drafts = ref.read(localDraftServiceProvider);
+    final cacheKey = _correctionDraftKey(active, requestId);
+    final scans = state.scans
+        .where(
+          (s) =>
+              s.userId == active.userId &&
+              (active.photoScanIds.contains(s.id) ||
+                  active.supportingDocumentScanIds.contains(s.id)),
+        )
+        .toList();
+    for (final id in active.photoScanIds) {
+      if (!current()) {
+        return false;
+      }
+      final index = scans.indexWhere((s) => s.id == id);
+      // Legacy originals stay readable as before; only locally captured photos
+      // and new links require upload. Recovery retains their local paths.
+      if (index == -1 || scans[index].localFilePath == null) {
+        if (!session.photoScanIds.contains(id)) {
+          return false;
+        }
+        continue;
+      }
+      if (scans[index].evidence?.constatId == active.id) {
+        continue;
+      }
+      final uploaded = await ref
+          .read(constatEvidenceServiceProvider)
+          .upload(
+            constatId: active.id,
+            scan: scans[index],
+            correctionRequestId: requestId,
+            position: active.photoScanIds.indexOf(id),
+          );
+      scans[index] = uploaded;
+      await drafts.saveDraft(
+        userId: cacheKey,
+        constat: active,
+        scans: scans,
+        clientRequestId: requestId,
+        syncStatus: LocalDraftSyncStatus.uploading,
+      );
+      if (!current()) {
+        return false;
+      }
+      state = state.copyWith(scans: _upsertScan(uploaded));
+    }
+    if (current()) {
+      final snapshots = <String, Map<String, dynamic>>{
+        for (final scan
+            in active.photoScansSnapshot ?? <Map<String, dynamic>>[])
+          if (scan['id'] is String) scan['id'] as String: scan,
+        for (final scan in scans)
+          if (scan.evidence?.constatId == active.id)
+            scan.id: scan.copyWith(localFilePath: null).toJson(),
+      };
+      state = state.copyWith(
+        activeConstat: state.activeConstat!.copyWith(
+          photoScansSnapshot: active.photoScanIds
+              .where(snapshots.containsKey)
+              .map((id) => snapshots[id]!)
+              .toList(),
+        ),
+      );
+    }
+    return current();
+  }
+
+  Future<ConstatSubmitResult> submitCorrectionSession() async {
+    final active = state.activeConstat;
+    final session = state.correctionSessionConstat;
+    final currentUid = state.currentUser.id.trim();
+    if (active == null || session == null || active.id != session.id) {
+      return ConstatSubmitResult.invalidDraft;
+    }
+    if (currentUid.isEmpty ||
+        active.userId != currentUid ||
+        session.userId != currentUid ||
+        session.status != ConstatStatus.submitted ||
+        !_hasCanonicalStatus(
+          session,
+          CanonicalBusinessStatus.correctionRequestedByPartyB,
+        ) ||
+        activeCorrectionRequestId == null) {
+      return ConstatSubmitResult.invalidDraft;
+    }
+
+    final requestId = activeCorrectionRequestId!;
+    final generation = _hydrationGen.current;
+    bool current() =>
+        state.currentUser.id == currentUid &&
+        _hydrationGen.current == generation &&
+        state.activeConstat?.id == active.id &&
+        activeCorrectionRequestId == requestId;
+    return _submissionFlight.run(
+      '$currentUid/${active.id}/$requestId/correction',
+      () async {
+        try {
+          final remote = ref.read(constatRemotePersistenceProvider);
+
+          if (LocalBackendConfig.enabled) {
+            final approvedPayload = jsonEncode(draftPayload(active));
+            final approvedPhotos = jsonEncode(active.photoScanIds);
+            if (!_canSubmitConfirmedDraft(active)) {
+              return ConstatSubmitResult.signatureRequired;
+            }
+            if (!await _prepareCorrectionEvidence(
+              active,
+              session,
+              requestId,
+              current,
+            )) {
+              return ConstatSubmitResult.uploadFailed;
+            }
+            if (!current()) {
+              return ConstatSubmitResult.sessionChanged;
+            }
+            if (jsonEncode(draftPayload(state.activeConstat!)) !=
+                    approvedPayload ||
+                jsonEncode(state.activeConstat!.photoScanIds) !=
+                    approvedPhotos) {
+              return ConstatSubmitResult.signatureRequired;
+            }
+            await ref
+                .read(localBackendProvider)
+                .prepareCorrection(state.activeConstat!, requestId);
+            _confirmedSubmissionSnapshot = jsonEncode(
+              state.activeConstat!.toJson(),
+            );
+            return ConstatSubmitResult.success;
+          }
+
+          // Targeted update of Party A / shared fields, avoiding Party B metadata
+          final patches = <String, dynamic>{
+            'accidentDateTime': active.accidentDateTime?.toIso8601String(),
+            'accidentLocation': active.accidentLocation,
+            'accidentLatitude': active.accidentLatitude,
+            'accidentLongitude': active.accidentLongitude,
+            'accidentDescription': active.accidentDescription,
+            'notes': active.notes,
+            'driverProfileId': active.driverProfileId,
+            'vehicleProfileId': active.vehicleProfileId,
+            'insuranceProfileId': active.insuranceProfileId,
+            'driverSnapshot': active.driverSnapshot,
+            'vehicleSnapshot': active.vehicleSnapshot,
+            'insuranceSnapshot': active.insuranceSnapshot,
+            'photoScanIds': active.photoScanIds,
+            'supportingDocumentScanIds': active.supportingDocumentScanIds,
+            'updatedAt': DateTime.now().toIso8601String(),
+            'partyAInsuranceSnapshot': active.partyAInsuranceSnapshot,
+            'partyBTargetInsuranceSnapshot':
+                active.partyBTargetInsuranceSnapshot,
+          };
+
+          await remote.patchConstatFields(
+            ownerUid: active.userId,
+            constatId: active.id,
+            patches: patches,
+          );
+
+          if (!current()) {
+            return ConstatSubmitResult.sessionChanged;
+          }
+          try {
+            if (!await _prepareCorrectionEvidence(
+              active,
+              session,
+              requestId,
+              current,
+            )) {
+              return ConstatSubmitResult.uploadFailed;
+            }
+          } catch (_) {
+            return ConstatSubmitResult.uploadFailed;
+          }
+
+          return ConstatSubmitResult.success;
+        } catch (e) {
+          debugPrint('submitCorrectionSession failed: $e');
+          return ConstatSubmitResult.remoteSaveFailed;
+        }
+      },
+    );
+  }
+
+  String? get activeCorrectionRequestId {
+    final requests = state.correctionSessionConstat?.partyBCorrectionRequests;
+    return inspectCorrectionHistory(
+      requests?.map((request) => request.toJson()).toList() ?? const [],
+    ).activeRequestId;
+  }
+
+  CorrectionHistoryInspection get correctionHistoryInspection {
+    final requests = state.correctionSessionConstat?.partyBCorrectionRequests;
+    return inspectCorrectionHistory(
+      requests?.map((request) => request.toJson()).toList() ?? const [],
+    );
+  }
+
+  Future<CorrectionSessionCompletion> completeCorrectionSession(
+    String expectedRequestId,
+  ) async {
+    if (expectedRequestId.isEmpty ||
+        activeCorrectionRequestId != expectedRequestId) {
+      return const CorrectionSessionCompletion(
+        submitResult: ConstatSubmitResult.invalidDraft,
+        reconfirmed: false,
+      );
+    }
+
+    final submitResult = await submitCorrectionSession();
+    if (submitResult != ConstatSubmitResult.success) {
+      return CorrectionSessionCompletion(
+        submitResult: submitResult,
+        reconfirmed: false,
+      );
+    }
+
+    final reconfirmed = await reconfirmAfterPartyBCorrection(expectedRequestId);
+    return CorrectionSessionCompletion(
+      submitResult: submitResult,
+      reconfirmed: reconfirmed,
+    );
+  }
+
+  Future<bool> reconfirmAfterPartyBCorrection(String expectedRequestId) async {
+    final session = state.correctionSessionConstat;
+    final active = state.activeConstat;
+    final currentUid = state.currentUser.id.trim();
+    if (session == null ||
+        active == null ||
+        active.id != session.id ||
+        currentUid.isEmpty ||
+        session.userId != currentUid ||
+        session.status != ConstatStatus.submitted ||
+        !_hasCanonicalStatus(
+          session,
+          CanonicalBusinessStatus.correctionRequestedByPartyB,
+        ) ||
+        activeCorrectionRequestId != expectedRequestId) {
+      return false;
+    }
+
+    final constatId = session.id;
+    final generation = _hydrationGen.current;
+    return _partyBFlight.run('${constatId}_reconfirm', () async {
+      try {
+        final requests = session.partyBCorrectionRequests;
+        final historyInspection = correctionHistoryInspection;
+        if (requests == null ||
+            requests.isEmpty ||
+            !historyInspection.isConsistent ||
+            historyInspection.activeRequestId != expectedRequestId ||
+            requests.last.id != expectedRequestId) {
+          return false;
+        }
+
+        if (LocalBackendConfig.enabled) {
+          if (!_canSubmitConfirmedDraft(active)) {
+            return false;
+          }
+          await ref
+              .read(localBackendProvider)
+              .prepareCorrection(active, expectedRequestId);
+        }
+        final now = DateTime.now();
+        final remote = ref.read(constatRemotePersistenceProvider);
+        await remote.resolveActiveCorrectionRequest(
+          ownerUid: session.userId,
+          constatId: session.id,
+          actorUid: currentUid,
+          requestId: expectedRequestId,
+          expectedState: CanonicalBusinessStatus.correctionRequestedByPartyB,
+          targetState: CanonicalBusinessStatus.waitingPartyB,
+          additionalPatches: {
+            'approvalStatus': 'pending',
+            'approvalRequestedAt': now.toIso8601String(),
+            'partyAReconfirmedAt': now.toIso8601String(),
+            'updatedAt': now.toIso8601String(),
+            'partyBRejectionReason': null,
+            'partyBRejectedAt': null,
+            'partyBRejectedByUid': null,
+            'partyBConfirmedAt': null,
+            'partyBConfirmedByUid': null,
+            'correctionReason': null,
+          },
+        );
+
+        if (state.currentUser.id != currentUid ||
+            _hydrationGen.current != generation ||
+            activeCorrectionRequestId != expectedRequestId) {
+          return false;
+        }
+        // Remove only this correction's cache, after server confirmation.
+        // The ordinary paused draft has a different key and directory.
+        try {
+          final drafts = ref.read(localDraftServiceProvider);
+          final cacheKey = _correctionDraftKey(session, expectedRequestId);
+          if (drafts.hasDraft(cacheKey)) {
+            await drafts.clearDraft(cacheKey);
+          }
+        } catch (_) {
+          // A cleanup failure retains confirmed bytes for a later retry.
+        }
+        if (state.currentUser.id != currentUid ||
+            _hydrationGen.current != generation ||
+            activeCorrectionRequestId != expectedRequestId) {
+          return false;
+        }
+
+        final resolvedRequests = <PartyBCorrectionRequest>[
+          ...requests.take(requests.length - 1),
+          requests.last.copyWith(resolvedAt: now, resolvedByUid: currentUid),
+        ];
+        final canonical = LocalBackendConfig.enabled
+            ? decodeDraft(
+                (ref
+                            .read(localBackendProvider)
+                            .journal('/constats/${active.id}')!['resource']
+                        as Map)['constat']
+                    as Json,
+                currentUid,
+              )
+            : active;
+        final reconfirmedConstat = canonical.copyWith(
+          status: ConstatStatus.submitted,
+          approvalStatus: 'pending',
+          approvalRequestedAt: now,
+          partyAReconfirmedAt: now,
+          updatedAt: now,
+          partyBRejectionReason: null,
+          partyBRejectedAt: null,
+          partyBRejectedByUid: null,
+          partyBConfirmedAt: null,
+          partyBConfirmedByUid: null,
+          correctionReason: null,
+          partyBCorrectionRequests: resolvedRequests,
+        );
+        final hadPausedDraft = state.pausedDraftConstat != null;
+        state = state.copyWith(
+          constats: _upsertConstat(reconfirmedConstat),
+          correctionSessionConstat: null,
+          activeConstat: state.pausedDraftConstat,
+          scans: hadPausedDraft ? state.pausedDraftScans : state.scans,
+          pausedDraftConstat: null,
+          pausedDraftScans: const [],
+        );
+
+        await _createReconfirmNotification(
+          constatId: constatId,
+          targetUid: session.approvalRequestedToUid ?? '',
+          ownerUid: session.userId,
+        );
+
+        return true;
+      } catch (e) {
+        return false;
+      }
+    });
+  }
+
+  Future<bool> confirmByPartyB(String constatId) async {
+    final currentUserId = state.currentUser.id;
+    return _partyBFlight.run('${constatId}_respond', () async {
+      try {
+        final constat = state.crossUserReviewConstat;
+        if (constat == null || constat.id != constatId) {
+          return false;
+        }
+        if (constat.approvalRequestedToUid != currentUserId) {
+          return false;
+        }
+
+        if (!isPartyBInfoComplete(constat)) {
+          return false;
+        }
+
+        final remote = ref.read(constatRemotePersistenceProvider);
+        await remote.executePartyBTransition(
+          ownerUid: constat.userId,
+          constatId: constatId,
+          actorUid: currentUserId,
+          expectedState: CanonicalBusinessStatus.waitingPartyB,
+          targetState: CanonicalBusinessStatus.waitingAdmin,
+          patches: {
+            'approvalStatus': 'accepted',
+            'approvalResponse': 'accepted',
+            'approvalRespondedAt': DateTime.now().toIso8601String(),
+            'updatedAt': DateTime.now().toIso8601String(),
+            'partyBConfirmedAt': DateTime.now().toIso8601String(),
+            'partyBConfirmedByUid': currentUserId,
+          },
+        );
+
+        await _createResponseNotification(
+          constatId: constatId,
+          ownerUid: constat.userId,
+          accepted: true,
+        );
+
+        return true;
+      } catch (e) {
+        return false;
+      }
+    });
+  }
+
+  Future<bool> rejectByPartyB(String constatId, String reason) async {
+    final currentUserId = state.currentUser.id;
+    return _partyBFlight.run('${constatId}_respond', () async {
+      try {
+        final constat = state.crossUserReviewConstat;
+        if (constat == null ||
+            constat.id != constatId ||
+            reason.trim().isEmpty) {
+          return false;
+        }
+        if (constat.approvalRequestedToUid != currentUserId) {
+          return false;
+        }
+
+        final remote = ref.read(constatRemotePersistenceProvider);
+        await remote.executePartyBTransition(
+          ownerUid: constat.userId,
+          constatId: constatId,
+          actorUid: currentUserId,
+          expectedState: CanonicalBusinessStatus.waitingPartyB,
+          targetState: CanonicalBusinessStatus.rejectedByPartyB,
+          patches: {
+            'approvalStatus': 'rejected',
+            'approvalResponse': 'rejected',
+            'approvalRespondedAt': DateTime.now().toIso8601String(),
+            'updatedAt': DateTime.now().toIso8601String(),
+            'partyBRejectedAt': DateTime.now().toIso8601String(),
+            'partyBRejectedByUid': currentUserId,
+            'partyBRejectionReason': reason.trim(),
+          },
+        );
+
+        await _createResponseNotification(
+          constatId: constatId,
+          ownerUid: constat.userId,
+          accepted: false,
+        );
+
+        return true;
+      } catch (e) {
+        return false;
+      }
+    });
+  }
+
+  Future<bool> requestCorrectionByPartyB(
+    String constatId,
+    String reason,
+  ) async {
+    final currentUserId = state.currentUser.id;
+    return _partyBFlight.run('${constatId}_correction', () async {
+      try {
+        final constat = state.crossUserReviewConstat;
+        if (constat == null ||
+            constat.id != constatId ||
+            reason.trim().isEmpty) {
+          return false;
+        }
+        if (constat.approvalRequestedToUid != currentUserId) {
+          return false;
+        }
+
+        final newRequest = {
+          'id': DateTime.now().millisecondsSinceEpoch.toString(),
+          'requestedAt': DateTime.now().toIso8601String(),
+          'requestedByUid': currentUserId,
+          'reason': reason.trim(),
+        };
+
+        final remote = ref.read(constatRemotePersistenceProvider);
+        await remote.executePartyBTransition(
+          ownerUid: constat.userId,
+          constatId: constatId,
+          actorUid: currentUserId,
+          expectedState: CanonicalBusinessStatus.waitingPartyB,
+          targetState: CanonicalBusinessStatus.correctionRequestedByPartyB,
+          patches: {
+            'approvalStatus':
+                LegacyToCanonicalMapper.partyBCorrectionWriteValue,
+            'correctionReason': reason.trim(),
+            'updatedAt': DateTime.now().toIso8601String(),
+          },
+          newCorrectionRequest: newRequest,
+        );
+
+        await _createCorrectionNotification(
+          constatId: constatId,
+          ownerUid: constat.userId,
+        );
+
+        return true;
+      } catch (e) {
+        return false;
+      }
+    });
+  }
+
+  Future<void> _createCorrectionNotification({
+    required String constatId,
+    required String ownerUid,
+  }) async {
+    if (LocalBackendConfig.enabled) {
+      return;
+    } // Fastify persists the notification in its transaction.
+    if (ownerUid.isEmpty || constatId.isEmpty) {
+      return;
+    }
+    try {
       await FirebaseFirestore.instance
           .collection('users')
-          .doc(constat.userId)
-          .collection('constats')
-          .doc(constatId)
-          .set(updatedConstat.toJson(), SetOptions(merge: true));
-
-      if (accepted) {
-        await _mirrorConstatToApproved(updatedConstat);
-      } else {
-        await _removeApprovedMirror(constatId);
-      }
-
-      // Notify Party A (the constat owner) of the response.
-      // Isolated — a notification failure must never block the approval result.
-      await _createResponseNotification(
-        constatId: constatId,
-        ownerUid: constat.userId,
-        accepted: accepted,
-      );
-
-      debugPrint('Constat $constatId approval response: $response');
-      return true;
+          .doc(ownerUid)
+          .collection('notifications')
+          .doc('notif_correction_$constatId')
+          .set({
+            'id': 'notif_correction_$constatId',
+            'userId': ownerUid,
+            'type': 'constat_response',
+            'title': 'Correction Requested',
+            'body': 'The other party has requested corrections to the constat.',
+            'constatId': constatId,
+            'ownerUid': ownerUid,
+            'read': false,
+            'createdAt': DateTime.now().toIso8601String(),
+          }, SetOptions(merge: true));
     } catch (e) {
-      debugPrint('Error responding to constat approval: $e');
-      return false;
+      // Notification delivery is best-effort.
+    }
+  }
+
+  Future<void> _createReconfirmNotification({
+    required String constatId,
+    required String targetUid,
+    required String ownerUid,
+  }) async {
+    if (LocalBackendConfig.enabled) {
+      return;
+    } // Fastify persists the notification in its transaction.
+    if (targetUid.isEmpty || constatId.isEmpty) {
+      return;
+    }
+    try {
+      await FirebaseFirestore.instance
+          .collection('users')
+          .doc(targetUid)
+          .collection('notifications')
+          .doc('notif_reconfirm_$constatId')
+          .set({
+            'id': 'notif_reconfirm_$constatId',
+            'userId': targetUid,
+            'type': 'constat_request',
+            'title': 'Constat Corrected',
+            'body': 'The constat has been corrected. Please review it again.',
+            'constatId': constatId,
+            'ownerUid': ownerUid,
+            'read': false,
+            'createdAt': DateTime.now().toIso8601String(),
+          }, SetOptions(merge: true));
+    } catch (e) {
+      // Notification delivery is best-effort.
     }
   }
 
@@ -1843,10 +3206,11 @@ class AppSessionNotifier extends Notifier<AppSessionState> {
     required String ownerUid,
     required bool accepted,
   }) async {
+    if (LocalBackendConfig.enabled) {
+      return;
+    } // Fastify persists the notification in its transaction.
     if (ownerUid.isEmpty || constatId.isEmpty) {
-      debugPrint(
-        '[NotifResponse] Skipping — ownerUid or constatId is empty',
-      );
+      debugPrint('[NotifResponse] Skipping — ownerUid or constatId is empty');
       return;
     }
 
@@ -1891,52 +3255,12 @@ class AppSessionNotifier extends Notifier<AppSessionState> {
           'users/{userId}/notifications/{notifId}.',
         );
       } else {
-        debugPrint('[NotifResponse] ERROR — FirebaseException: ${e.code} ${e.message}');
+        debugPrint(
+          '[NotifResponse] ERROR — FirebaseException: ${e.code} ${e.message}',
+        );
       }
     } catch (e) {
       debugPrint('[NotifResponse] ERROR — $e');
-    }
-  }
-
-  /// Mirror an accepted constat to the top-level approved_constats collection.
-  Future<void> _mirrorConstatToApproved(Constat constat) async {
-    try {
-      final data = <String, dynamic>{
-        ...constat.toJson(),
-        'ownerUid': constat.userId,
-        'approverUid': constat.approvalRequestedToUid,
-        'mirroredAt': DateTime.now().toIso8601String(),
-        'approvalStatus': 'accepted',
-      };
-
-      await FirebaseFirestore.instance
-          .collection('approved_constats')
-          .doc(constat.id)
-          .set(data, SetOptions(merge: true));
-
-      debugPrint('Mirrored constat ${constat.id} to approved_constats');
-    } catch (e) {
-      debugPrint('Error mirroring constat to approved_constats: $e');
-    }
-  }
-
-  /// Remove a rejected constat mirror from approved_constats if it exists.
-  Future<void> _removeApprovedMirror(String constatId) async {
-    try {
-      final doc = await FirebaseFirestore.instance
-          .collection('approved_constats')
-          .doc(constatId)
-          .get();
-
-      if (doc.exists) {
-        await FirebaseFirestore.instance
-            .collection('approved_constats')
-            .doc(constatId)
-            .delete();
-        debugPrint('Removed approved_constats mirror for $constatId');
-      }
-    } catch (e) {
-      debugPrint('Error removing approved_constats mirror: $e');
     }
   }
 
@@ -1992,135 +3316,219 @@ class AppSessionNotifier extends Notifier<AppSessionState> {
     required String licenseNumber,
     required String nationalId,
     required String phoneNumber,
+    List<FormPoint> signature = const [],
+    OfficialPartyForm? officialParty,
   }) async {
-    try {
-      final constat = getConstatById(constatId);
-      if (constat == null) {
-        debugPrint('Constat not found: $constatId');
+    final uid = state.currentUser.id;
+    return _partyBFlight.run('$uid::$constatId', () async {
+      try {
+        final constat = _editablePartyBReview(constatId, uid);
+        if (constat == null) {
+          return false;
+        }
+
+        final driverSnapshot = <String, dynamic>{
+          'fullName': fullName,
+          'licenseNumber': licenseNumber,
+          'nationalId': nationalId.isEmpty ? null : nationalId,
+          'phoneNumber': phoneNumber,
+          'signature': signature.map((point) => point.toJson()).toList(),
+          if (officialParty != null) 'officialParty': officialParty.toJson(),
+        };
+
+        final now = DateTime.now();
+        final remote = ref.read(constatRemotePersistenceProvider);
+        await remote.patchConstatFields(
+          ownerUid: constat.userId,
+          constatId: constatId,
+          patches: {
+            'partyBDriverSnapshot': driverSnapshot,
+            'updatedAt': now.toIso8601String(),
+          },
+        );
+        state = state.copyWith(
+          crossUserReviewConstat: constat.copyWith(
+            partyBDriverSnapshot: driverSnapshot,
+            officialForm: officialParty == null
+                ? constat.officialForm
+                : constat.officialForm.copyWith(partyB: officialParty),
+            updatedAt: now,
+          ),
+        );
+        return true;
+      } catch (e) {
         return false;
       }
-
-      final now = DateTime.now();
-      final driverSnapshot = <String, dynamic>{
-        'fullName': fullName,
-        'licenseNumber': licenseNumber,
-        'nationalId': nationalId.isEmpty ? null : nationalId,
-        'phoneNumber': phoneNumber,
-      };
-
-      final updatedConstat = constat.copyWith(
-        partyBDriverSnapshot: driverSnapshot,
-        updatedAt: now,
-      );
-
-      // Update local state
-      state = state.copyWith(constats: _upsertConstat(updatedConstat));
-
-      // Save to Firestore
-      await _saveConstatToFirestore(updatedConstat);
-
-      debugPrint('Saved Party B driver info for constat $constatId');
-      return true;
-    } catch (e) {
-      debugPrint('Error saving Party B driver info: $e');
-      return false;
-    }
+    });
   }
 
   /// Save Party B vehicle information
   Future<bool> savePartyBVehicleInfo({
     required String constatId,
-    required String plateNumber,
     required String brand,
     required String model,
+    required String plateNumber,
     required String vin,
   }) async {
-    try {
-      final constat = getConstatById(constatId);
-      if (constat == null) {
-        debugPrint('Constat not found: $constatId');
+    final uid = state.currentUser.id;
+    return _partyBFlight.run('$uid::$constatId', () async {
+      try {
+        final constat = _editablePartyBReview(constatId, uid);
+        if (constat == null) {
+          return false;
+        }
+
+        final vehicleSnapshot = <String, dynamic>{
+          'brand': brand,
+          'model': model,
+          'plateNumber': plateNumber,
+          'vin': vin,
+        };
+
+        final now = DateTime.now();
+        final remote = ref.read(constatRemotePersistenceProvider);
+        await remote.patchConstatFields(
+          ownerUid: constat.userId,
+          constatId: constatId,
+          patches: {
+            'partyBVehicleSnapshot': vehicleSnapshot,
+            'updatedAt': now.toIso8601String(),
+          },
+        );
+        state = state.copyWith(
+          crossUserReviewConstat: constat.copyWith(
+            partyBVehicleSnapshot: vehicleSnapshot,
+            updatedAt: now,
+          ),
+        );
+        return true;
+      } catch (e) {
         return false;
       }
-
-      final now = DateTime.now();
-      final vehicleSnapshot = <String, dynamic>{
-        'plateNumber': plateNumber,
-        'brand': brand,
-        'model': model,
-        'vin': vin,
-      };
-
-      final updatedConstat = constat.copyWith(
-        partyBVehicleSnapshot: vehicleSnapshot,
-        updatedAt: now,
-      );
-
-      // Update local state
-      state = state.copyWith(constats: _upsertConstat(updatedConstat));
-
-      // Save to Firestore
-      await _saveConstatToFirestore(updatedConstat);
-
-      debugPrint('Saved Party B vehicle info for constat $constatId');
-      return true;
-    } catch (e) {
-      debugPrint('Error saving Party B vehicle info: $e');
-      return false;
-    }
+    });
   }
 
   /// Save Party B insurance information and mark completion
   Future<bool> savePartyBInsuranceInfo({
     required String constatId,
-    required String insuranceNumber,
     required String companyName,
+    required String insuranceNumber,
     required String policyHolderName,
     required String policyType,
   }) async {
-    try {
-      final constat = getConstatById(constatId);
-      if (constat == null) {
-        debugPrint('Constat not found: $constatId');
+    final uid = state.currentUser.id;
+    return _partyBFlight.run('$uid::$constatId', () async {
+      try {
+        final constat = _editablePartyBReview(constatId, uid);
+        if (constat == null) {
+          return false;
+        }
+
+        final insuranceSnapshot = <String, dynamic>{
+          'companyName': companyName,
+          'insuranceNumber': insuranceNumber,
+          'policyHolderName': policyHolderName,
+          'policyType': policyType,
+        };
+
+        final now = DateTime.now();
+        final remote = ref.read(constatRemotePersistenceProvider);
+        await remote.patchConstatFields(
+          ownerUid: constat.userId,
+          constatId: constatId,
+          patches: {
+            'partyBInsuranceSnapshot': insuranceSnapshot,
+            'partyBCompletedAt': now.toIso8601String(),
+            'partyBCompletedByUid': uid,
+            'updatedAt': now.toIso8601String(),
+          },
+        );
+        state = state.copyWith(
+          crossUserReviewConstat: constat.copyWith(
+            partyBInsuranceSnapshot: insuranceSnapshot,
+            partyBCompletedAt: now,
+            partyBCompletedByUid: uid,
+            updatedAt: now,
+          ),
+        );
+        return true;
+      } catch (e) {
         return false;
       }
-
-      final now = DateTime.now();
-      final insuranceSnapshot = <String, dynamic>{
-        'insuranceNumber': insuranceNumber,
-        'companyName': companyName,
-        'policyHolderName': policyHolderName,
-        'policyType': policyType.isEmpty ? null : policyType,
-      };
-
-      final updatedConstat = constat.copyWith(
-        partyBInsuranceSnapshot: insuranceSnapshot,
-        partyBCompletedAt: now,
-        partyBCompletedByUid: state.currentUser.id,
-        updatedAt: now,
-      );
-
-      // Update local state
-      state = state.copyWith(constats: _upsertConstat(updatedConstat));
-
-      // Save to Firestore
-      await _saveConstatToFirestore(updatedConstat);
-
-      debugPrint('Saved Party B insurance info for constat $constatId');
-      return true;
-    } catch (e) {
-      debugPrint('Error saving Party B insurance info: $e');
-      return false;
-    }
+    });
   }
 
-  void _setActiveConstat(Constat constat) {
+  Future<void> _setActiveConstat(Constat constat, {bool synchronize = true}) {
+    if (LocalBackendConfig.enabled) {
+      if (state.correctionSessionConstat?.id == constat.id &&
+          activeCorrectionRequestId != null) {
+        state = state.copyWith(activeConstat: constat);
+        return ref
+            .read(localDraftServiceProvider)
+            .saveDraft(
+              userId: _correctionDraftKey(constat, activeCorrectionRequestId!),
+              constat: constat,
+              scans: state.scans,
+            );
+      }
+      if (synchronize) return _saveLocalBackendDraft(constat);
+    }
     state = state.copyWith(
       activeConstat: constat,
       constats: _upsertConstat(constat),
     );
 
-    // Save to Firestore asynchronously
-    _saveConstatToFirestore(constat);
+    final localSave = _persistEditableDraftLocally(constat);
+    if (synchronize) _queueConstatFirestoreSave(constat);
+    return localSave;
+  }
+
+  void _queueConstatFirestoreSave(Constat constat) {
+    _remoteDraftPersistenceTail = _remoteDraftPersistenceTail
+        .catchError((_) {})
+        .then((_) => _saveConstatToFirestore(constat));
+  }
+
+  Future<void> _persistEditableDraftLocally(Constat constat) {
+    if (constat.status != ConstatStatus.draft ||
+        constat.userId.isEmpty ||
+        constat.userId != state.currentUser.id) {
+      return Future<void>.value();
+    }
+    final linkedIds = <String>{
+      ...constat.photoScanIds,
+      ...constat.supportingDocumentScanIds,
+      if (constat.driverSnapshot?['driverDocumentScanId'] case final String id)
+        id,
+    };
+    final scans = state.scans
+        .where(
+          (scan) =>
+              scan.userId == constat.userId && linkedIds.contains(scan.id),
+        )
+        .toList();
+    final drafts = ref.read(localDraftServiceProvider);
+    final previous = drafts.getDraft(constat.userId);
+    final clientRequestId = previous?.constat.id == constat.id
+        ? previous?.clientRequestId
+        : constat.id;
+    final completion = Completer<void>();
+    _draftPersistenceTail = _draftPersistenceTail.catchError((_) {}).then((
+      _,
+    ) async {
+      try {
+        await drafts.saveDraft(
+          userId: constat.userId,
+          constat: constat,
+          scans: scans,
+          clientRequestId: clientRequestId,
+        );
+        completion.complete();
+      } catch (error, stackTrace) {
+        completion.completeError(error, stackTrace);
+      }
+    });
+    return completion.future;
   }
 
   List<DocumentScan> _upsertScan(DocumentScan scan) {
@@ -2312,39 +3720,621 @@ class AppSessionNotifier extends Notifier<AppSessionState> {
   }
 
   Constat? getConstatById(String id) {
+    final currentUid = state.currentUser.id.trim();
+    final correctionSession = state.correctionSessionConstat;
+    final active = state.activeConstat;
+    if (correctionSession?.id == id &&
+        active?.id == id &&
+        currentUid.isNotEmpty &&
+        correctionSession?.userId == currentUid &&
+        active?.userId == currentUid) {
+      return active;
+    }
+    if (active?.id == id &&
+        currentUid.isNotEmpty &&
+        active?.userId == currentUid) {
+      return active;
+    }
+
+    final crossUser = state.crossUserReviewConstat;
+    if (crossUser?.id == id &&
+        currentUid.isNotEmpty &&
+        crossUser?.userId == state.crossUserReviewOwnerUid &&
+        crossUser?.userId != currentUid &&
+        crossUser?.approvalRequestedToUid == currentUid) {
+      return crossUser;
+    }
+
     try {
-      return state.constats.firstWhere((constat) => constat.id == id);
+      return state.constats.firstWhere(
+        (constat) => constat.id == id && constat.userId == currentUid,
+      );
     } catch (_) {
       return null;
     }
   }
 
-  Future<void> discardActiveDraft() async {
-    final draft = state.activeConstat;
-    if (draft == null || draft.status != ConstatStatus.draft) return;
+  final _submissionFlight = KeyedSingleFlight<ConstatSubmitResult>();
+  final _reviewRefreshFlight = KeyedSingleFlight<void>();
+  final _partyBFlight = KeyedSingleFlight<bool>();
+  final _hydrationGen = AuthHydrationGeneration();
 
-    final updatedConstats =
-        state.constats.where((c) => c.id != draft.id).toList();
+  Constat? _editablePartyBReview(String constatId, String uid) {
+    final authenticatedUid = uid.trim();
+    final constat = state.crossUserReviewConstat;
+    if (authenticatedUid.isEmpty ||
+        constat == null ||
+        constat.id != constatId ||
+        constat.userId == authenticatedUid ||
+        constat.approvalRequestedToUid != authenticatedUid ||
+        constat.status != ConstatStatus.submitted ||
+        !_hasCanonicalStatus(constat, CanonicalBusinessStatus.waitingPartyB)) {
+      return null;
+    }
+    return constat;
+  }
+
+  bool _hasCanonicalStatus(Constat constat, CanonicalBusinessStatus expected) {
+    try {
+      return LegacyToCanonicalMapper.mapStatus(
+            legacyStatus: constat.status,
+            legacyApprovalStatus: constat.approvalStatus,
+            legacyAdminReviewStatus: constat.adminReviewStatus,
+          ) ==
+          expected;
+    } on LegacyMappingException {
+      return false;
+    }
+  }
+
+  @visibleForTesting
+  Future<void> recoverLocalDraftForTesting(String uid) {
+    return _recoverLocalDraft(uid);
+  }
+
+  Future<void> _recoverLocalDraft(String uid) async {
+    if (uid.trim().isEmpty || state.currentUser.id.trim() != uid) {
+      return;
+    }
+    final gen = _hydrationGen.begin(uid);
 
     state = state.copyWith(
-      constats: updatedConstats,
-      clearActiveConstat: true,
+      recovery: const ConstatRecoveryState(
+        status: ConstatRecoveryStatus.checking,
+      ),
     );
 
-    final userId = draft.userId;
-    if (userId.isEmpty) return;
+    final drafts = ref.read(localDraftServiceProvider);
+    final remote = ref.read(constatRemotePersistenceProvider);
 
-    try {
-      await FirebaseFirestore.instance
-          .collection('users')
-          .doc(userId)
-          .collection('constats')
-          .doc(draft.id)
-          .delete();
-      debugPrint('Discarded draft ${draft.id} from Firestore');
-    } catch (e) {
-      debugPrint('Error discarding draft from Firestore: $e');
+    final local = await drafts.loadDraft(uid);
+    if (local.draft == null) {
+      if (_hydrationGen.isCurrent(uid: uid, generation: gen) &&
+          state.currentUser.id.trim() == uid) {
+        state = state.copyWith(
+          recovery: const ConstatRecoveryState(
+            status: ConstatRecoveryStatus.none,
+          ),
+        );
+      }
+      return;
     }
+
+    RemoteConstatLookupResult? remoteResult;
+    try {
+      remoteResult = await remote
+          .lookupConstat(ownerUid: uid, constatId: local.draft!.constat.id)
+          .timeout(const Duration(seconds: 10));
+    } on FirebaseException catch (error) {
+      debugPrint(
+        '[ConstatRecovery] Remote lookup failed: '
+        'code=${error.code}, message=${error.message}',
+      );
+    } catch (error) {
+      debugPrint(
+        '[ConstatRecovery] Remote lookup failed: ${error.runtimeType}',
+      );
+    }
+
+    final decision = decideConstatRecovery(
+      local: local.draft!,
+      remote: remoteResult,
+    );
+    debugPrint(
+      '[ConstatRecovery] Verification result: '
+      'localStatus=${local.draft!.syncStatus.name}, '
+      'lastError=${local.draft!.lastErrorCode?.name}, '
+      'linkedPhotos=${local.draft!.constat.photoScanIds.length}, '
+      'recoveredScans=${local.draft!.scans.length}, '
+      'remoteState=${remoteResult?.state.name}, decision=${decision.name}',
+    );
+
+    if (!_hydrationGen.isCurrent(uid: uid, generation: gen) ||
+        state.currentUser.id.trim() != uid) {
+      return;
+    }
+
+    final recoveryStatus = switch (decision) {
+      ConstatRecoveryDecision.resumeLocal =>
+        ConstatRecoveryStatus.editableDraft,
+      ConstatRecoveryDecision.useRemoteDraft =>
+        ConstatRecoveryStatus.editableDraft,
+      ConstatRecoveryDecision.retrySubmission =>
+        ConstatRecoveryStatus.failedSubmission,
+      ConstatRecoveryDecision.remoteSubmitted =>
+        ConstatRecoveryStatus.recoveredSubmitted,
+      ConstatRecoveryDecision.cleanupRemoteSuccess =>
+        ConstatRecoveryStatus.cleanupPending,
+      ConstatRecoveryDecision.completeDiscard =>
+        ConstatRecoveryStatus.discardPending,
+      ConstatRecoveryDecision.retryDiscard =>
+        ConstatRecoveryStatus.discardPending,
+      ConstatRecoveryDecision.inconsistent =>
+        ConstatRecoveryStatus.inconsistent,
+      ConstatRecoveryDecision.remoteUnavailable =>
+        ConstatRecoveryStatus.verificationUnavailable,
+    };
+
+    final recoveredDraft = decision == ConstatRecoveryDecision.useRemoteDraft
+        ? remoteResult?.constat
+        : local.draft?.constat;
+
+    state = state.copyWith(
+      recovery: ConstatRecoveryState(
+        status: recoveryStatus,
+        draft: recoveredDraft,
+        scans: local.draft?.scans ?? const [],
+        clientRequestId: local.draft?.clientRequestId,
+        remoteSubmitted: remoteResult?.constat,
+      ),
+    );
+  }
+
+  // ignore: unused_element
+  void _mergeRecoveredScans(List<DocumentScan> recoveredScans) {
+    final Map<String, DocumentScan> merged = {};
+    for (final scan in recoveredScans) {
+      merged[scan.id] = scan;
+    }
+    for (final scan in state.scans) {
+      merged[scan.id] = scan;
+    }
+    state = state.copyWith(scans: merged.values.toList());
+  }
+
+  bool _canSubmitConfirmedDraft(Constat draft) {
+    final insuranceNumber = InsuranceSummaryMapper.contractNumber(
+      draft.partyAInsuranceSnapshot ?? draft.insuranceSnapshot,
+    );
+    return draft.status == ConstatStatus.draft &&
+        draft.userId == state.currentUser.id &&
+        insuranceNumber.isNotEmpty &&
+        draft.officialForm
+            .validationErrors(
+              accidentDateTime: draft.accidentDateTime,
+              location: draft.accidentLocation,
+            )
+            .isEmpty &&
+        _confirmedSubmissionSnapshot == jsonEncode(draft.toJson());
+  }
+
+  Future<ConstatSubmitResult> submitConstat({
+    VoidCallback? onUploading,
+    VoidCallback? onSubmitting,
+    ValueChanged<String>? onPartyBAssociationFailure,
+  }) async {
+    final active = state.activeConstat;
+    if (active == null || active.status != ConstatStatus.draft) {
+      return ConstatSubmitResult.invalidDraft;
+    }
+
+    return _submissionFlight.run('${active.userId}/${active.id}', () async {
+      await _draftPersistenceTail;
+      if (LocalBackendConfig.enabled) {
+        await _remoteDraftPersistenceTail;
+      }
+      final draft = state.activeConstat;
+      if (draft == null ||
+          draft.id != active.id ||
+          draft.status != ConstatStatus.draft) {
+        return ConstatSubmitResult.invalidDraft;
+      }
+
+      if (!_canSubmitConfirmedDraft(draft)) {
+        return ConstatSubmitResult.signatureRequired;
+      }
+
+      await _draftPersistenceTail;
+      if (LocalBackendConfig.enabled) {
+        await _remoteDraftPersistenceTail;
+      }
+      if (!identical(state.activeConstat, draft) ||
+          state.currentUser.id != draft.userId) {
+        return ConstatSubmitResult.sessionChanged;
+      }
+
+      final drafts = ref.read(localDraftServiceProvider);
+      final remote = ref.read(constatRemotePersistenceProvider);
+      final service = ConstatSubmissionService(remote: remote, drafts: drafts);
+      final local = drafts.getDraft(draft.userId);
+      final requestId = local?.constat.id == draft.id
+          ? local!.clientRequestId
+          : draft.id;
+
+      final generation = _hydrationGen.current;
+      bool current() =>
+          state.currentUser.id == draft.userId &&
+          _hydrationGen.current == generation &&
+          state.activeConstat?.id == draft.id &&
+          state.activeConstat?.status == ConstatStatus.draft;
+      final scans = state.scans
+          .where(
+            (s) =>
+                draft.photoScanIds.contains(s.id) ||
+                draft.supportingDocumentScanIds.contains(s.id),
+          )
+          .toList();
+
+      final submittedConstat = draft.copyWith(status: ConstatStatus.submitted);
+
+      final result = await service.submit(
+        draft: draft,
+        submitted: submittedConstat,
+        currentScans: () => scans,
+        prepare: () => _prepareConstatEvidence(
+          draft,
+          scans,
+          current,
+          requestId,
+          onUploading: onUploading,
+        ),
+        onSubmitting: onSubmitting,
+        onPartyBAssociationFailure: onPartyBAssociationFailure,
+        clientRequestId: requestId,
+        isSubmissionStillCurrent: current,
+        onRemoteConfirmed: (confirmed) {
+          if (current()) {
+            final withPhotos = confirmed.copyWith(
+              photoScansSnapshot: scans
+                  .where((s) => draft.photoScanIds.contains(s.id))
+                  .map((s) => s.copyWith(localFilePath: null).toJson())
+                  .toList(),
+            );
+            state = state.copyWith(
+              activeConstat: withPhotos,
+              constats: _upsertConstat(withPhotos),
+            );
+          }
+        },
+      );
+
+      if (state.currentUser.id == draft.userId &&
+          _hydrationGen.current == generation &&
+          state.recovery.draft?.id == draft.id) {
+        if (result == ConstatSubmissionPersistenceResult.success ||
+            result == ConstatSubmissionPersistenceResult.alreadySubmitted) {
+          state = state.copyWith(recovery: const ConstatRecoveryState());
+        } else if (result ==
+            ConstatSubmissionPersistenceResult.localCleanupFailed) {
+          await _recoverLocalDraft(draft.userId);
+        }
+      }
+
+      return switch (result) {
+        ConstatSubmissionPersistenceResult.success =>
+          ConstatSubmitResult.success,
+        ConstatSubmissionPersistenceResult.alreadySubmitted =>
+          ConstatSubmitResult.success,
+        ConstatSubmissionPersistenceResult.invalidOwner =>
+          ConstatSubmitResult.invalidOwner,
+        ConstatSubmissionPersistenceResult.localDraftSaveFailed =>
+          ConstatSubmitResult.localDraftSaveFailed,
+        ConstatSubmissionPersistenceResult.preparationFailed =>
+          ConstatSubmitResult.uploadFailed,
+        ConstatSubmissionPersistenceResult.missingLinkedScan =>
+          ConstatSubmitResult.missingLinkedScan,
+        ConstatSubmissionPersistenceResult.sessionChanged =>
+          ConstatSubmitResult.sessionChanged,
+        ConstatSubmissionPersistenceResult.remoteCheckFailed =>
+          ConstatSubmitResult.remoteSaveFailed,
+        ConstatSubmissionPersistenceResult.remoteSaveFailed =>
+          ConstatSubmitResult.remoteSaveFailed,
+        ConstatSubmissionPersistenceResult.partyBAssociationFailed =>
+          ConstatSubmitResult.partyBAssociationFailed,
+        ConstatSubmissionPersistenceResult.localCleanupFailed =>
+          ConstatSubmitResult.successLocalCleanupPending,
+      };
+    });
+  }
+
+  Future<bool> _prepareConstatEvidence(
+    Constat draft,
+    List<DocumentScan> scans,
+    bool Function() current,
+    String requestId, {
+    VoidCallback? onUploading,
+  }) async {
+    if (!current()) {
+      return false;
+    }
+    final remote = ref.read(constatRemotePersistenceProvider);
+    if (LocalBackendConfig.enabled || draft.photoScanIds.isNotEmpty) {
+      // Persist the canonical scan IDs before the backend accepts evidence.
+      await remote.saveConstat(draft);
+    }
+    if (draft.photoScanIds.isEmpty) {
+      return true;
+    }
+    final drafts = ref.read(localDraftServiceProvider);
+    final evidence = ref.read(constatEvidenceServiceProvider);
+    if (scans.any(
+      (scan) =>
+          draft.photoScanIds.contains(scan.id) &&
+          scan.evidence?.constatId != draft.id,
+    )) {
+      onUploading?.call();
+    }
+    for (final id in draft.photoScanIds) {
+      if (!current()) {
+        return false;
+      }
+      final index = scans.indexWhere(
+        (s) => s.id == id && s.userId == draft.userId,
+      );
+      if (index == -1) {
+        return false;
+      }
+      if (scans[index].evidence?.constatId == draft.id) {
+        continue;
+      }
+      final uploaded = await evidence.upload(
+        constatId: draft.id,
+        scan: scans[index],
+        position: draft.photoScanIds.indexOf(id),
+      );
+      scans[index] = uploaded;
+      // Save each confirmed upload before another network operation; a restart
+      // can reuse its stable scan ID and immutable backend object.
+      await drafts.saveDraft(
+        userId: draft.userId,
+        constat: draft,
+        scans: scans,
+        syncStatus: LocalDraftSyncStatus.uploading,
+        clientRequestId: requestId,
+      );
+      if (!current()) {
+        return false;
+      }
+      state = state.copyWith(scans: _upsertScan(uploaded));
+    }
+    return current();
+  }
+
+  Future<void> retryRecoveryCheck() async {
+    final status = state.recovery.status;
+    if (status == ConstatRecoveryStatus.verificationUnavailable ||
+        status == ConstatRecoveryStatus.inconsistent) {
+      await _recoverLocalDraft(state.currentUser.id);
+    }
+  }
+
+  final _recoveryMaintenanceFlight = KeyedSingleFlight<void>();
+
+  Future<void> retryRecoveryMaintenance() {
+    final draft = state.recovery.draft;
+    if (draft == null) {
+      return Future<void>.value();
+    }
+    return _recoveryMaintenanceFlight.run(
+      '${draft.userId}/${draft.id}',
+      _retryRecoveryMaintenance,
+    );
+  }
+
+  Future<void> _retryRecoveryMaintenance() async {
+    final recovery = state.recovery;
+    final draft = recovery.draft;
+    final uid = state.currentUser.id;
+    if (draft == null ||
+        uid.isEmpty ||
+        draft.userId != uid ||
+        (recovery.status != ConstatRecoveryStatus.cleanupPending &&
+            recovery.status != ConstatRecoveryStatus.discardPending)) {
+      return;
+    }
+
+    final generation = _hydrationGen.current;
+    bool current() =>
+        state.currentUser.id == uid &&
+        _hydrationGen.current == generation &&
+        identical(state.recovery, recovery);
+    final service = ConstatDraftDiscardService(
+      remote: ref.read(constatRemotePersistenceProvider),
+      drafts: ref.read(localDraftServiceProvider),
+    );
+    final requestId = recovery.clientRequestId ?? draft.id;
+    final result = recovery.status == ConstatRecoveryStatus.cleanupPending
+        ? await service.retryCleanup(
+            currentUid: uid,
+            constatId: draft.id,
+            isCurrent: current,
+          )
+        : await service.discard(
+            currentUid: uid,
+            draft: draft,
+            scans: recovery.scans,
+            clientRequestId: requestId,
+            isCurrent: current,
+          );
+    if (!current()) {
+      return;
+    }
+    final submitted = result.remoteSubmitted;
+    if (result.result == DraftDiscardResult.success ||
+        (result.result == DraftDiscardResult.cleanupFailed &&
+            submitted != null)) {
+      state = state.copyWith(
+        constats: submitted != null
+            ? _upsertConstat(submitted)
+            : state.constats.where((item) => item.id != draft.id).toList(),
+        activeConstat: state.activeConstat?.id == draft.id
+            ? submitted
+            : state.activeConstat,
+        recovery: result.result == DraftDiscardResult.success
+            ? const ConstatRecoveryState()
+            : ConstatRecoveryState(
+                status: ConstatRecoveryStatus.cleanupPending,
+                draft: submitted,
+                scans: recovery.scans,
+                clientRequestId: requestId,
+                remoteSubmitted: submitted,
+              ),
+      );
+    }
+  }
+
+  Future<ConstatSubmitResult> retryRecoveredSubmission() async {
+    final recovery = state.recovery;
+    final draft = recovery.draft;
+    if (draft != null && draft.userId != state.currentUser.id) {
+      return ConstatSubmitResult.invalidOwner;
+    }
+    if (recovery.status != ConstatRecoveryStatus.failedSubmission ||
+        draft == null ||
+        draft.status != ConstatStatus.draft) {
+      return ConstatSubmitResult.recoveryUnavailable;
+    }
+
+    final active = state.activeConstat;
+    if (active != null) {
+      if (active.id != draft.id || active.status != ConstatStatus.draft) {
+        return ConstatSubmitResult.recoveryUnavailable;
+      }
+      if (jsonEncode(active.toJson()) != jsonEncode(draft.toJson())) {
+        return ConstatSubmitResult.signatureRequired;
+      }
+    } else {
+      restoreLocalDraft();
+    }
+
+    if (!_canSubmitConfirmedDraft(draft)) {
+      return ConstatSubmitResult.signatureRequired;
+    }
+
+    return submitConstat();
+  }
+
+  Future<void> discardUnreadableRecovery() async {
+    state = state.copyWith(
+      recovery: const ConstatRecoveryState(status: ConstatRecoveryStatus.none),
+    );
+  }
+
+  Future<void> dismissRecoveryNotice() async {
+    state = state.copyWith(
+      recovery: const ConstatRecoveryState(status: ConstatRecoveryStatus.none),
+    );
+  }
+
+  Future<DraftDiscardResult> discardActiveDraft({String? expectedId}) async {
+    final draft = state.activeConstat;
+    if (draft == null || draft.status != ConstatStatus.draft) {
+      return DraftDiscardResult.nothingToDiscard;
+    }
+    if (expectedId != null && draft.id != expectedId) {
+      return DraftDiscardResult.remoteUnavailable;
+    }
+    if (LocalBackendConfig.enabled) {
+      if (draft.userId != state.currentUser.id) {
+        return DraftDiscardResult.invalidOwner;
+      }
+      final pending = _localDiscard;
+      if (pending != null) return pending;
+      final operation = _discardLocalBackendDraft(draft);
+      _localDiscard = operation;
+      try {
+        return await operation;
+      } finally {
+        _localDiscard = null;
+      }
+    }
+
+    final drafts = ref.read(localDraftServiceProvider);
+    final remote = ref.read(constatRemotePersistenceProvider);
+    final service = ConstatDraftDiscardService(remote: remote, drafts: drafts);
+
+    final result = await service.discard(
+      currentUid: state.currentUser.id,
+      draft: draft,
+      scans: state.scans
+          .where(
+            (s) =>
+                draft.photoScanIds.contains(s.id) ||
+                draft.supportingDocumentScanIds.contains(s.id),
+          )
+          .toList(),
+      clientRequestId: draft.id,
+    );
+
+    if (result.result == DraftDiscardResult.success ||
+        result.result == DraftDiscardResult.nothingToDiscard) {
+      final updatedConstats = state.constats
+          .where((c) => c.id != draft.id)
+          .toList();
+      state = state.copyWith(constats: updatedConstats, activeConstat: null);
+    }
+
+    return result.result;
+  }
+
+  Future<DraftDiscardResult> _discardLocalBackendDraft(Constat draft) async {
+    final uid = draft.userId;
+    final generation = _hydrationGen.current;
+    final backend = ref.read(localBackendProvider);
+    await _draftPersistenceTail;
+    await _remoteDraftPersistenceTail;
+    if (!_isHydrationCurrent(uid, generation) ||
+        state.activeConstat?.id != draft.id) {
+      return DraftDiscardResult.remoteUnavailable;
+    }
+    try {
+      await backend.discardDraft(draft);
+    } on LocalBackendException {
+      return DraftDiscardResult.remoteUnavailable;
+    }
+    return _clearDiscardedDraft(draft, generation);
+  }
+
+  Future<DraftDiscardResult> _clearDiscardedDraft(
+    Constat draft,
+    int generation,
+  ) async {
+    final uid = draft.userId;
+    final backend = ref.read(localBackendProvider);
+    final drafts = ref.read(localDraftServiceProvider);
+    final journalKey = 'sync:$uid:/constats/${draft.id}';
+    try {
+      if (drafts.getDraft(uid)?.constat.id == draft.id) {
+        await drafts.clearDraft(uid);
+      }
+      await backend.store.delete(journalKey);
+    } catch (_) {
+      return DraftDiscardResult.cleanupFailed;
+    }
+    _localDiscardRevision++;
+    if (_isHydrationCurrent(uid, generation)) {
+      state = state.copyWith(
+        constats: state.constats.where((item) => item.id != draft.id).toList(),
+        activeConstat: state.activeConstat?.id == draft.id
+            ? null
+            : state.activeConstat,
+        pausedDraftConstat: state.pausedDraftConstat?.id == draft.id
+            ? null
+            : state.pausedDraftConstat,
+      );
+      ref.read(localBackendNoticeProvider.notifier).state = null;
+    }
+    return DraftDiscardResult.success;
   }
 
   String _constatReference(DateTime dateTime) {
@@ -2356,9 +4346,76 @@ class AppSessionNotifier extends Notifier<AppSessionState> {
   }
 }
 
+enum ConstatSubmitResult {
+  signatureRequired,
+  uploadFailed,
+  missingLinkedScan,
+  recoveryUnavailable,
+  missingInsurance,
+  invalidDraft,
+  invalidOwner,
+  sessionChanged,
+  localDraftSaveFailed,
+  remoteSaveFailed,
+  partyBAssociationFailed,
+  successSessionChanged,
+  successLocalCleanupPending,
+  success,
+}
+
+@immutable
+class CorrectionSessionCompletion {
+  const CorrectionSessionCompletion({
+    required this.submitResult,
+    required this.reconfirmed,
+  });
+
+  final ConstatSubmitResult submitResult;
+  final bool reconfirmed;
+
+  bool get isSuccess =>
+      submitResult == ConstatSubmitResult.success && reconfirmed;
+}
+
+enum ConstatRecoveryStatus {
+  checking,
+  editableDraft,
+  failedSubmission,
+  cleanupPending,
+  verificationUnavailable,
+  corrupt,
+  unsupportedVersion,
+  inconsistent,
+  discardPending,
+  recoveredSubmitted,
+  none,
+}
+
+class ConstatRecoveryState {
+  const ConstatRecoveryState({
+    this.status = ConstatRecoveryStatus.none,
+    this.draft,
+    this.scans = const [],
+    this.clientRequestId,
+    this.remoteSubmitted,
+  });
+
+  final ConstatRecoveryStatus status;
+  final Constat? draft;
+  final List<DocumentScan> scans;
+  final String? clientRequestId;
+  final Constat? remoteSubmitted;
+}
+
+enum LocalProfilesStatus { loading, ready, unavailable }
+
+enum LocalDossiersStatus { loading, ready, unavailable }
+
 class AppSessionState {
   const AppSessionState({
     required this.currentUser,
+    this.localProfilesStatus = LocalProfilesStatus.ready,
+    this.localDossiersStatus = LocalDossiersStatus.ready,
     this.insuranceProfiles = const <InsuranceProfile>[],
     this.vehicleProfiles = const <VehicleProfile>[],
     this.driverProfiles = const <DriverProfile>[],
@@ -2366,9 +4423,34 @@ class AppSessionState {
     this.constats = const <Constat>[],
     this.activeScan,
     this.activeConstat,
+    this.recovery = const ConstatRecoveryState(),
+    this.crossUserReviewConstat,
+    this.crossUserReviewOwnerUid,
+    this.correctionSessionConstat,
+    this.pausedDraftConstat,
+    this.pausedDraftScans = const [],
   });
 
   final UserProfile currentUser;
+  final LocalProfilesStatus localProfilesStatus;
+  final LocalDossiersStatus localDossiersStatus;
+  String? get displayName {
+    final driver = mainDriverProfile;
+    final selectedDriverName = [
+      driver?.firstName,
+      driver?.fullName,
+    ].whereType<String>();
+    for (final candidate in [currentUser.fullName, ...selectedDriverName]) {
+      final value = candidate?.trim();
+      if (value != null &&
+          value.isNotEmpty &&
+          value.toLowerCase() != 'utilisateur') {
+        return value;
+      }
+    }
+    return null;
+  }
+
   final List<InsuranceProfile> insuranceProfiles;
   final List<VehicleProfile> vehicleProfiles;
   final List<DriverProfile> driverProfiles;
@@ -2376,10 +4458,18 @@ class AppSessionState {
   final List<Constat> constats;
   final DocumentScan? activeScan;
   final Constat? activeConstat;
+  final ConstatRecoveryState recovery;
+  final Constat? crossUserReviewConstat;
+  final String? crossUserReviewOwnerUid;
+  final Constat? correctionSessionConstat;
+  final Constat? pausedDraftConstat;
+  final List<DocumentScan> pausedDraftScans;
 
   InsuranceProfile? get mainInsuranceProfile {
     final profileId = currentUser.mainInsuranceProfileId;
-    if (profileId == null) return null;
+    if (profileId == null) {
+      return null;
+    }
     return insuranceProfiles
         .where((profile) => profile.id == profileId)
         .firstOrNull;
@@ -2387,7 +4477,9 @@ class AppSessionState {
 
   VehicleProfile? get mainVehicleProfile {
     final profileId = currentUser.mainVehicleProfileId;
-    if (profileId == null) return null;
+    if (profileId == null) {
+      return null;
+    }
     return vehicleProfiles
         .where((profile) => profile.id == profileId)
         .firstOrNull;
@@ -2395,7 +4487,9 @@ class AppSessionState {
 
   DriverProfile? get mainDriverProfile {
     final profileId = currentUser.mainDriverProfileId;
-    if (profileId == null) return null;
+    if (profileId == null) {
+      return null;
+    }
     return driverProfiles
         .where((profile) => profile.id == profileId)
         .firstOrNull;
@@ -2411,29 +4505,55 @@ class AppSessionState {
     return List<HistoryItem>.unmodifiable(items);
   }
 
+  static const Object unset = Object();
+
   AppSessionState copyWith({
     UserProfile? currentUser,
+    LocalProfilesStatus? localProfilesStatus,
+    LocalDossiersStatus? localDossiersStatus,
     List<InsuranceProfile>? insuranceProfiles,
     List<VehicleProfile>? vehicleProfiles,
     List<DriverProfile>? driverProfiles,
     List<DocumentScan>? scans,
     List<Constat>? constats,
-    DocumentScan? activeScan,
-    bool clearActiveScan = false,
-    Constat? activeConstat,
-    bool clearActiveConstat = false,
+    Object? activeScan = unset,
+    Object? activeConstat = unset,
+    ConstatRecoveryState? recovery,
+    Object? crossUserReviewConstat = unset,
+    Object? crossUserReviewOwnerUid = unset,
+    Object? correctionSessionConstat = unset,
+    Object? pausedDraftConstat = unset,
+    List<DocumentScan>? pausedDraftScans,
   }) {
     return AppSessionState(
       currentUser: currentUser ?? this.currentUser,
+      localProfilesStatus: localProfilesStatus ?? this.localProfilesStatus,
+      localDossiersStatus: localDossiersStatus ?? this.localDossiersStatus,
       insuranceProfiles: insuranceProfiles ?? this.insuranceProfiles,
       vehicleProfiles: vehicleProfiles ?? this.vehicleProfiles,
       driverProfiles: driverProfiles ?? this.driverProfiles,
       scans: scans ?? this.scans,
       constats: constats ?? this.constats,
-      activeScan: clearActiveScan ? null : activeScan ?? this.activeScan,
-      activeConstat: clearActiveConstat
-          ? null
-          : activeConstat ?? this.activeConstat,
+      activeScan: identical(activeScan, unset)
+          ? this.activeScan
+          : activeScan as DocumentScan?,
+      activeConstat: identical(activeConstat, unset)
+          ? this.activeConstat
+          : activeConstat as Constat?,
+      recovery: recovery ?? this.recovery,
+      crossUserReviewConstat: identical(crossUserReviewConstat, unset)
+          ? this.crossUserReviewConstat
+          : crossUserReviewConstat as Constat?,
+      crossUserReviewOwnerUid: identical(crossUserReviewOwnerUid, unset)
+          ? this.crossUserReviewOwnerUid
+          : crossUserReviewOwnerUid as String?,
+      correctionSessionConstat: identical(correctionSessionConstat, unset)
+          ? this.correctionSessionConstat
+          : correctionSessionConstat as Constat?,
+      pausedDraftConstat: identical(pausedDraftConstat, unset)
+          ? this.pausedDraftConstat
+          : pausedDraftConstat as Constat?,
+      pausedDraftScans: pausedDraftScans ?? this.pausedDraftScans,
     );
   }
 }

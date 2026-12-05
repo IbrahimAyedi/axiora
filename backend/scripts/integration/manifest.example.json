@@ -1,0 +1,8 @@
+{
+  "format": 1,
+  "target": { "host": "127.0.0.1", "port": 55439, "database": "axiora_constats_it" },
+  "dataDirectory": "REPLACE_WITH_DISPOSABLE_DATA_DIRECTORY",
+  "systemIdentifier": "REPLACE_WITH_NEW_CLUSTER_IDENTIFIER",
+  "marker": "REPLACE_WITH_64_RANDOM_HEX_CHARACTERS",
+  "schemaSha256": "REPLACE_WITH_SCHEMA_ONLY_SQL_SHA256"
+}

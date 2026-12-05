@@ -1,0 +1,670 @@
+<section class="hero">
+  <div>
+    <h1>Constats acceptés</h1>
+  </div>
+  <button type="button" (click)="retry()" [disabled]="loading">Actualiser</button>
+</section>
+
+@if (loading) {
+  <div class="state" role="status">Chargement de la file des constats…</div>
+} @else if (error === 'permission-denied') {
+  <div class="state state--error" role="alert">
+    Accès refusé. Votre compte ne peut pas lire la file administrateur.
+    <button type="button" (click)="retry()">Réessayer</button>
+  </div>
+} @else if (error) {
+  <div class="state state--error" role="alert">
+    La file est momentanément indisponible. Réessayez dans quelques instants.
+    <button type="button" (click)="retry()">Réessayer</button>
+  </div>
+} @else if (constats.length === 0) {
+  <div class="state empty-state">
+    <strong>Aucun constat à examiner</strong><span>La file est vide.</span>
+  </div>
+} @else {
+  <section class="workspace">
+    <article class="panel list-panel">
+      <div class="panel__header">
+        <div>
+          <h2>File de révision</h2>
+          <span>{{ filteredConstats().length }} résultat(s)</span>
+        </div>
+        @if (limited) {
+          <div class="state" role="note" id="queue-limit-notice">
+            Affichage limité aux 50 constats les plus récents.
+          </div>
+        }
+      </div>
+      <form class="filters" [formGroup]="filtersForm" (ngSubmit)="applyFilters()">
+        <label
+          ><span>Recherche</span
+          ><input
+            formControlName="search"
+            placeholder="Référence, ID, partie, véhicule…"
+            (input)="applyFilters()"
+        /></label>
+        <label
+          ><span>Révision admin</span
+          ><select formControlName="reviewStatus" (change)="applyFilters()">
+            <option value="">Tous les statuts</option>
+            <option value="pending">En attente</option>
+            <option value="approved">Approuvé</option>
+            <option value="rejected">Rejeté</option>
+            <option value="unknown">Inconnu</option>
+          </select></label
+        >
+        <button type="button" class="secondary" (click)="resetFilters()">Réinitialiser</button>
+      </form>
+      @if (filteredConstats().length === 0) {
+        <div class="state">Aucun constat ne correspond aux filtres.</div>
+      } @else {
+        <div class="constat-list">
+          @for (constat of paginatedConstats(); track constat.ownerUid + '/' + constat.id) {
+            <button
+              type="button"
+              class="constat-card"
+              [class.constat-card--selected]="selectedConstat === constat"
+              (click)="selectConstat(constat.id, constat.ownerUid)"
+            >
+              <div class="card-top">
+                <strong>{{ constat.referenceNumber || 'Référence absente' }}</strong>
+                <span [class]="'status-badge status-' + constat.adminReviewStatus">{{
+                  reviewLabel(constat.adminReviewStatus)
+                }}</span>
+              </div>
+              <span class="document-id">{{ constat.id }}</span>
+              <p>
+                {{ constat.partyAName || 'Partie A non renseignée' }} <span>·</span>
+                {{ constat.partyBName || 'Partie B non renseignée' }}
+              </p>
+              <div class="meta">
+                <span>{{ dateLabel(constat.submittedAt || constat.createdAt) }}</span>
+                @if (constat.malformed) {
+                  <span class="warning">Données incomplètes</span>
+                }
+              </div>
+            </button>
+          }
+        </div>
+        <div class="pagination">
+          <button type="button" [disabled]="currentPage === 1" (click)="setPage(currentPage - 1)">
+            Précédent
+          </button>
+          <span>Page {{ currentPage }} / {{ totalPages() }}</span
+          ><button
+            type="button"
+            [disabled]="currentPage === totalPages()"
+            (click)="setPage(currentPage + 1)"
+          >
+            Suivant
+          </button>
+        </div>
+      }
+    </article>
+    <article class="panel detail-panel">
+      <div class="panel__header">
+        <div>
+          <h2>Détail du constat</h2>
+          <span>Dossier canonique sécurisé</span>
+        </div>
+        @if (selectedId) {
+          <button type="button" class="secondary" (click)="closeDetail()">Fermer</button>
+        }
+      </div>
+      @if (selectedConstat; as mirror) {
+        @if (detailState.status === 'loading' || detailState.status === 'idle') {
+          <div class="state" role="status">Chargement du détail canonique…</div>
+        } @else if (detailState.status === 'permission-denied') {
+          <div class="state state--error" role="alert">Accès refusé au dossier canonique.</div>
+        } @else if (detailState.status === 'not-found') {
+          <div class="state state--error" role="alert">
+            Le dossier canonique est introuvable ou son lien est invalide.
+          </div>
+        } @else if (detailState.status === 'unavailable') {
+          <div class="state state--error" role="alert">
+            Le détail est momentanément indisponible.
+            <button type="button" (click)="retryDetail()">Réessayer</button>
+          </div>
+        } @else if (detail; as canonical) {
+          <div class="detail-stack">
+            <section class="detail-box detail-hero">
+              <div>
+                <span>Référence</span
+                ><strong>{{ canonical.referenceNumber || 'Non renseignée' }}</strong>
+              </div>
+              <span [class]="'status-badge status-' + mirror.adminReviewStatus">{{
+                reviewLabel(mirror.adminReviewStatus)
+              }}</span>
+            </section>
+
+            @if (decisionState.status === 'success' && decisionState.result; as result) {
+              <div class="decision-banner decision-banner--success" role="status">
+                Décision enregistrée :
+                {{ result.decision === 'approved' ? 'constat approuvé' : 'constat rejeté' }}.
+              </div>
+            }
+            @if (decisionError) {
+              <div class="decision-banner decision-banner--error" role="alert">
+                {{ decisionError }}
+              </div>
+            }
+
+            @if (canDecide) {
+              <section class="detail-box decision-panel" aria-labelledby="decision-title">
+                <div>
+                  <h3 id="decision-title">Décision administrateur</h3>
+                  <p>Cette action est enregistrée sur le dossier canonique et son miroir.</p>
+                </div>
+                <div class="decision-actions">
+                  <button
+                    type="button"
+                    class="approve-button"
+                    [disabled]="decisionState.status === 'submitting'"
+                    (click)="openApproveDialog()"
+                  >
+                    Approuver
+                  </button>
+                  <button
+                    type="button"
+                    class="reject-button"
+                    [disabled]="decisionState.status === 'submitting'"
+                    (click)="openRejectDialog()"
+                  >
+                    Rejeter
+                  </button>
+                </div>
+              </section>
+            }
+
+            @if (decisionDialog) {
+              <section
+                class="detail-box decision-dialog"
+                role="dialog"
+                aria-modal="true"
+                aria-labelledby="decision-dialog-title"
+              >
+                <h3 id="decision-dialog-title">
+                  {{
+                    decisionDialog === 'approve' ? 'Confirmer l’approbation' : 'Confirmer le rejet'
+                  }}
+                </h3>
+                @if (decisionDialog === 'approve') {
+                  <p>Voulez-vous approuver définitivement ce constat ?</p>
+                } @else {
+                  <label for="reject-comment"
+                    >Motif du rejet <span aria-hidden="true">*</span></label
+                  >
+                  <textarea
+                    id="reject-comment"
+                    rows="4"
+                    [value]="rejectComment"
+                    [disabled]="decisionState.status === 'submitting'"
+                    [attr.aria-invalid]="rejectValidation"
+                    [attr.aria-describedby]="rejectValidation ? 'reject-comment-error' : null"
+                    (input)="setRejectComment($event)"
+                  ></textarea>
+                  @if (rejectValidation) {
+                    <p id="reject-comment-error" class="field-error" role="alert">
+                      Un motif de rejet est obligatoire.
+                    </p>
+                  }
+                }
+                <div class="dialog-actions">
+                  <button
+                    type="button"
+                    class="secondary"
+                    [disabled]="decisionState.status === 'submitting'"
+                    (click)="cancelDecision()"
+                  >
+                    Annuler
+                  </button>
+                  <button
+                    type="button"
+                    [class.approve-button]="decisionDialog === 'approve'"
+                    [class.reject-button]="decisionDialog === 'reject'"
+                    [disabled]="decisionState.status === 'submitting'"
+                    (click)="confirmDecision()"
+                  >
+                    {{ decisionState.status === 'submitting' ? 'Enregistrement…' : 'Confirmer' }}
+                  </button>
+                </div>
+              </section>
+            }
+
+            @if (
+              canonical.adminReviewStatus === 'approved' ||
+              canonical.adminReviewStatus === 'rejected'
+            ) {
+              <section class="detail-box audit-panel">
+                <h3>Historique de la décision</h3>
+                <dl>
+                  <div>
+                    <dt>Décision</dt>
+                    <dd>
+                      {{ canonical.adminReviewStatus === 'approved' ? 'Approuvé' : 'Rejeté' }}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>Date</dt>
+                    <dd>{{ dateLabel(canonical.adminReviewedAt) }}</dd>
+                  </div>
+                  <div>
+                    <dt>Administrateur (UID)</dt>
+                    <dd>{{ canonical.adminReviewedByUid || 'Non renseigné' }}</dd>
+                  </div>
+                  @if (canonical.adminReviewComment) {
+                    <div class="wide">
+                      <dt>Commentaire</dt>
+                      <dd>{{ canonical.adminReviewComment }}</dd>
+                    </div>
+                  }
+                </dl>
+              </section>
+            }
+
+            <section class="detail-box">
+              <h3>Résumé du constat</h3>
+              <dl>
+                <div>
+                  <dt>Constat ID</dt>
+                  <dd>{{ canonical.id }}</dd>
+                </div>
+                <div>
+                  <dt>Statut</dt>
+                  <dd>{{ canonical.status }}</dd>
+                </div>
+                <div>
+                  <dt>Acceptation</dt>
+                  <dd>{{ canonical.approvalStatus }}</dd>
+                </div>
+                <div>
+                  <dt>Révision admin</dt>
+                  <dd>{{ canonical.adminReviewStatus }}</dd>
+                </div>
+              </dl>
+            </section>
+
+            @if (canonical.partyA.fields.length || canonical.partyB.fields.length) {
+              <section class="detail-box">
+                <h3>Conducteurs</h3>
+                <div class="two-columns">
+                  <div>
+                    <h4>Conducteur A</h4>
+                    <dl class="single-column">
+                      @for (field of canonical.partyA.fields; track field.label) {
+                        <div>
+                          <dt>{{ field.label }}</dt>
+                          <dd>{{ field.value }}</dd>
+                        </div>
+                      }
+                    </dl>
+                  </div>
+                  <div>
+                    <h4>Conducteur B</h4>
+                    <dl class="single-column">
+                      @for (field of canonical.partyB.fields; track field.label) {
+                        <div>
+                          <dt>{{ field.label }}</dt>
+                          <dd>{{ field.value }}</dd>
+                        </div>
+                      }
+                    </dl>
+                  </div>
+                </div>
+              </section>
+            }
+
+            @if (canonical.vehicleA.fields.length || canonical.vehicleB.fields.length) {
+              <section class="detail-box">
+                <h3>Véhicules</h3>
+                <div class="two-columns">
+                  <div>
+                    <h4>Véhicule A</h4>
+                    <dl class="single-column">
+                      @for (field of canonical.vehicleA.fields; track field.label) {
+                        <div>
+                          <dt>{{ field.label }}</dt>
+                          <dd>{{ field.value }}</dd>
+                        </div>
+                      }
+                    </dl>
+                  </div>
+                  <div>
+                    <h4>Véhicule B</h4>
+                    <dl class="single-column">
+                      @for (field of canonical.vehicleB.fields; track field.label) {
+                        <div>
+                          <dt>{{ field.label }}</dt>
+                          <dd>{{ field.value }}</dd>
+                        </div>
+                      }
+                    </dl>
+                  </div>
+                </div>
+              </section>
+            }
+
+            @if (canonical.insuranceA.fields.length || canonical.insuranceB.fields.length) {
+              <section class="detail-box">
+                <h3>Assurance</h3>
+                <div class="two-columns">
+                  <div>
+                    <h4>Partie A</h4>
+                    <dl class="single-column">
+                      @for (field of canonical.insuranceA.fields; track field.label) {
+                        <div>
+                          <dt>{{ field.label }}</dt>
+                          <dd>{{ field.value }}</dd>
+                        </div>
+                      }
+                    </dl>
+                  </div>
+                  <div>
+                    <h4>Partie B</h4>
+                    <dl class="single-column">
+                      @for (field of canonical.insuranceB.fields; track field.label) {
+                        <div>
+                          <dt>{{ field.label }}</dt>
+                          <dd>{{ field.value }}</dd>
+                        </div>
+                      }
+                    </dl>
+                  </div>
+                </div>
+              </section>
+            }
+
+            <section class="detail-box">
+              <h3>Signatures</h3>
+              <div class="two-columns">
+                @for (party of [{ label: 'Partie A', trace: canonical.signatureA }, { label: 'Partie B', trace: canonical.signatureB }]; track party.label) {
+                  <div>
+                    <h4>{{ party.label }}</h4>
+                    @if (party.trace; as trace) {
+                      <svg class="signature-trace" [attr.viewBox]="trace.viewBox" role="img" [attr.aria-label]="'Signature ' + party.label">
+                        <path [attr.d]="trace.path" fill="none" stroke="currentColor" stroke-width="2"
+                          stroke-linecap="round" stroke-linejoin="round" vector-effect="non-scaling-stroke" />
+                      </svg>
+                    } @else {
+                      <p class="muted">Aucun tracé disponible</p>
+                    }
+                  </div>
+                }
+              </div>
+            </section>
+
+            @if (canonical.sketch; as sketch) {
+              <section class="detail-box">
+                <h3>Croquis de l’accident</h3>
+                <svg class="signature-trace" [attr.viewBox]="sketch.viewBox" role="img" aria-label="Croquis de l’accident">
+                  <path [attr.d]="sketch.path" fill="none" stroke="currentColor" stroke-width="2"
+                    stroke-linecap="round" stroke-linejoin="round" vector-effect="non-scaling-stroke" />
+                </svg>
+              </section>
+            }
+
+            @if (canonical.partyBDeclaration.length) {
+              <section class="detail-box">
+                <h3>Déclaration de la partie B</h3>
+                <dl>
+                  @for (field of canonical.partyBDeclaration; track field.label) {
+                    <div class="wide">
+                      <dt>{{ field.label }}</dt>
+                      <dd>{{ field.value }}</dd>
+                    </div>
+                  }
+                </dl>
+              </section>
+            }
+
+            @if (
+              canonical.accidentDateTime ||
+              canonical.accidentLocation ||
+              canonical.accidentDescription ||
+              canonical.notes
+            ) {
+              <section class="detail-box">
+                <h3>Accident</h3>
+                <dl>
+                  @if (canonical.accidentDateTime) {
+                    <div>
+                      <dt>Date</dt>
+                      <dd>{{ dateLabel(canonical.accidentDateTime) }}</dd>
+                    </div>
+                  }
+                  @if (canonical.accidentLocation) {
+                    <div>
+                      <dt>Lieu</dt>
+                      <dd>{{ canonical.accidentLocation }}</dd>
+                    </div>
+                  }
+                  @if (canonical.accidentDescription) {
+                    <div class="wide">
+                      <dt>Description</dt>
+                      <dd>{{ canonical.accidentDescription }}</dd>
+                    </div>
+                  }
+                  @if (canonical.notes) {
+                    <div class="wide">
+                      <dt>Notes</dt>
+                      <dd>{{ canonical.notes }}</dd>
+                    </div>
+                  }
+                </dl>
+              </section>
+            }
+
+            <section class="detail-box">
+              <h3>Statut / workflow</h3>
+              <dl>
+                <div>
+                  <dt>Créé</dt>
+                  <dd>{{ dateLabel(canonical.createdAt) }}</dd>
+                </div>
+                <div>
+                  <dt>Mis à jour</dt>
+                  <dd>{{ dateLabel(canonical.updatedAt) }}</dd>
+                </div>
+                <div>
+                  <dt>Soumis</dt>
+                  <dd>{{ dateLabel(canonical.submittedAt) }}</dd>
+                </div>
+                <div>
+                  <dt>Accepté par la partie B</dt>
+                  <dd>{{ dateLabel(canonical.partyBConfirmedAt) }}</dd>
+                </div>
+                @if (canonical.adminReviewedAt) {
+                  <div>
+                    <dt>Révision admin</dt>
+                    <dd>{{ dateLabel(canonical.adminReviewedAt) }}</dd>
+                  </div>
+                }
+              </dl>
+              @if (canonical.corrections.length) {
+                <div class="subsection">
+                  <h4>Historique des corrections</h4>
+                  @for (correction of canonical.corrections; track $index) {
+                    <p>
+                      {{ correction.reason || 'Motif non renseigné' }} ·
+                      {{ dateLabel(correction.requestedAt) }}
+                    </p>
+                  }
+                </div>
+              }
+            </section>
+
+            @if (canonical.evidence.length) {
+              <section class="detail-box">
+                <h3>Pièces justificatives / preuves</h3>
+                <div class="evidence-list">
+                  @for (item of canonical.evidence; track item.scanId) {
+                    <div class="evidence-row">
+                      <div class="evidence-summary">
+                        @if (previewFor(item.scanId); as preview) {
+                          @if (preview.status === 'success' && preview.objectUrl) {
+                            <button
+                              type="button"
+                              class="evidence-thumbnail"
+                              [attr.aria-label]="'Agrandir ' + item.label"
+                              (click)="openEvidence(item)"
+                            >
+                              <img [src]="preview.objectUrl" [alt]="item.label" />
+                            </button>
+                          } @else if (preview.status === 'loading') {
+                            <span class="thumbnail-placeholder" role="status">Chargement…</span>
+                          } @else {
+                            <span class="thumbnail-placeholder thumbnail-placeholder--error">
+                              Aperçu indisponible
+                            </span>
+                          }
+                        }
+                        <div>
+                          <strong>{{ item.label }}</strong
+                          ><span>{{ item.contentType }} · {{ item.status }}</span>
+                        </div>
+                      </div>
+                      <button type="button" class="secondary" (click)="openEvidence(item)">
+                        Afficher
+                      </button>
+                      @if (item.hasAnnotation) {
+                        <button type="button" class="secondary" (click)="openAnnotation(item)">
+                          Afficher l’image annotée
+                        </button>
+                      }
+                    </div>
+                  }
+                </div>
+                @if (evidenceState.status !== 'idle') {
+                  <div
+                    class="evidence-viewer"
+                    role="dialog"
+                    aria-modal="true"
+                    aria-label="Preuve sélectionnée"
+                  >
+                    <div class="viewer-header">
+                      <strong>{{ evidenceState.label }}</strong
+                      ><button type="button" class="secondary" (click)="closeEvidence()">
+                        Fermer
+                      </button>
+                    </div>
+                    @if (evidenceState.status === 'loading') {
+                      <p role="status">Chargement sécurisé de la preuve…</p>
+                    } @else if (evidenceState.status === 'success' && evidenceState.objectUrl) {
+                      <img
+                        [src]="evidenceState.objectUrl"
+                        [alt]="evidenceState.label || 'Preuve du constat'"
+                      />
+                    } @else if (evidenceState.status === 'unsupported') {
+                      <p class="viewer-error">Type de document non pris en charge</p>
+                    } @else if (evidenceState.status === 'denied') {
+                      <p class="viewer-error">Accès refusé à cette preuve.</p>
+                    } @else if (evidenceState.status === 'not-found') {
+                      <p class="viewer-error">La preuve demandée est introuvable.</p>
+                    } @else {
+                      <p class="viewer-error">La preuve est momentanément indisponible.</p>
+                      <button type="button" class="secondary" (click)="retryEvidence()">
+                        Réessayer
+                      </button>
+                    }
+                  </div>
+                }
+              </section>
+            }
+
+            @if (canonical.scans.length) {
+              <section class="detail-box">
+                <h3>OCR / scans</h3>
+                <div class="scan-list">
+                  @for (scan of canonical.scans; track scan.id) {
+                    <article class="scan-card">
+                      <h4>{{ scanTypeLabel(scan.type) }}</h4>
+                      <p class="muted">
+                        {{ scan.status }}
+                        @if (scan.confidence) {
+                          · confiance {{ scan.confidence }}
+                        }
+                      </p>
+                      @if (scan.fields.length) {
+                        <dl class="single-column">
+                          @for (field of scan.fields; track field.label) {
+                            <div>
+                              <dt>{{ field.label }}</dt>
+                              <dd>{{ field.value }}</dd>
+                            </div>
+                          }
+                        </dl>
+                      }
+                    </article>
+                  }
+                </div>
+              </section>
+            }
+
+            @if (canonical.damage.length) {
+              <section class="detail-box">
+                <h3>Analyse des dégâts</h3>
+                <div class="scan-list">
+                  @for (damage of canonical.damage; track damage.scanId) {
+                    <article class="scan-card">
+                      <h4>{{ damage.label }}</h4>
+                      <dl class="single-column">
+                        <div>
+                          <dt>Dommage détecté</dt>
+                          <dd>{{ yesNo(damage.detected) }}</dd>
+                        </div>
+                        @if (damage.status) {
+                          <div>
+                            <dt>Statut</dt>
+                            <dd>{{ damage.status }}</dd>
+                          </div>
+                        }
+                        @if (damage.confidence) {
+                          <div>
+                            <dt>Confiance</dt>
+                            <dd>{{ damage.confidence }}</dd>
+                          </div>
+                        }
+                        @if (damage.totalDetections) {
+                          <div>
+                            <dt>Détections</dt>
+                            <dd>{{ damage.totalDetections }}</dd>
+                          </div>
+                        }
+                        @if (damage.estimate) {
+                          <div>
+                            <dt>Estimation indicative</dt>
+                            <dd>{{ damage.estimate }}</dd>
+                          </div>
+                        }
+                        @if (damage.costLines?.length) {
+                          <div>
+                            <dt>Montants par pièce</dt>
+                            @for (line of damage.costLines; track $index) {
+                              <dd>{{ line }}</dd>
+                            }
+                          </div>
+                        }
+                        @if (damage.findings.length) {
+                          <div>
+                            <dt>Types observés</dt>
+                            <dd>{{ damage.findings.join(', ') }}</dd>
+                          </div>
+                        }
+                      </dl>
+                    </article>
+                  }
+                </div>
+              </section>
+            }
+          </div>
+        }
+      } @else if (selectedId) {
+        <div class="state state--error">Ce constat n’existe pas dans la file accessible.</div>
+      } @else {
+        <div class="state detail-empty">
+          Sélectionnez un constat pour consulter les données disponibles.
+        </div>
+      }
+    </article>
+  </section>
+}

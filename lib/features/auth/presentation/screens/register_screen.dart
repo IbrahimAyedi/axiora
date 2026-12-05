@@ -1,24 +1,28 @@
-import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../../../app/router/route_names.dart';
 import '../../../../app/theme/app_colors.dart';
+import '../../../../app/theme/app_tokens.dart';
+import '../../../../core/services/cloud_functions_service.dart';
+import '../../../../core/services/local_backend.dart';
 import '../../../../core/storage/cache_keys.dart';
 import '../../../../core/utils/validators.dart';
-import '../../../../core/widgets/app_text_input.dart';
+import '../../../../core/widgets/app_route_back.dart';
+import '../widgets/auth_form.dart';
+import '../widgets/auth_icon.dart';
 
-class RegisterScreen extends StatefulWidget {
+class RegisterScreen extends ConsumerStatefulWidget {
   const RegisterScreen({super.key});
 
   @override
-  State<RegisterScreen> createState() => _RegisterScreenState();
+  ConsumerState<RegisterScreen> createState() => _RegisterScreenState();
 }
 
-class _RegisterScreenState extends State<RegisterScreen> {
+class _RegisterScreenState extends ConsumerState<RegisterScreen> {
   final _formKey = GlobalKey<FormState>();
 
   final _firstNameController = TextEditingController();
@@ -30,6 +34,27 @@ class _RegisterScreenState extends State<RegisterScreen> {
   final _confirmPasswordController = TextEditingController();
 
   bool _submitting = false;
+  bool _hidePassword = true;
+  bool _hideConfirmation = true;
+
+  Future<void> _rollbackIncompleteRegistration() async {
+    final user = FirebaseAuth.instance.currentUser;
+    if (user == null) return;
+    try {
+      await user.delete();
+    } catch (deleteError) {
+      debugPrint(
+        '[Register] Failed to delete incomplete Auth account: $deleteError',
+      );
+      try {
+        await FirebaseAuth.instance.signOut();
+      } catch (signOutError) {
+        debugPrint(
+          '[Register] Failed to sign out incomplete account: $signOutError',
+        );
+      }
+    }
+  }
 
   @override
   void dispose() {
@@ -43,72 +68,135 @@ class _RegisterScreenState extends State<RegisterScreen> {
     super.dispose();
   }
 
-  // ── Business logic — unchanged ────────────────────────────────────────────
+  // ── Business logic — TRUSTED BACKEND REGISTRATION ──────────────────────────
 
   Future<void> _submit() async {
     if (!_formKey.currentState!.validate() || _submitting) return;
     if (mounted) setState(() => _submitting = true);
 
-    final insuranceNumber = _insuranceNumberController.text.trim();
+    if (LocalBackendConfig.enabled) {
+      try {
+        await ref
+            .read(localBackendProvider)
+            .register(_emailController.text.trim(), _passwordController.text);
+        if (!mounted) return;
+        _passwordController.clear();
+        _confirmPasswordController.clear();
+        context.go(RouteNames.loginPath);
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text(
+              'Demande reçue. La création du compte n’est pas confirmée. Connectez-vous séparément.',
+            ),
+          ),
+        );
+      } on LocalBackendException catch (error) {
+        if (mounted) {
+          ScaffoldMessenger.of(
+            context,
+          ).showSnackBar(SnackBar(content: Text(error.message)));
+        }
+      } finally {
+        if (mounted) {
+          _passwordController.clear();
+          _confirmPasswordController.clear();
+          setState(() => _submitting = false);
+        }
+      }
+      return;
+    }
 
     try {
-      final insuranceDoc = await FirebaseFirestore.instance
-          .collection('insurance_users')
-          .doc(insuranceNumber)
-          .get();
+      // Step 1: Create Firebase Auth account
+      await FirebaseAuth.instance.createUserWithEmailAndPassword(
+        email: _emailController.text.trim(),
+        password: _passwordController.text,
+      );
 
-      if (insuranceDoc.exists) {
+      // Step 2: Call trusted backend for registration
+      // Backend will create users/{uid} and insurance_users/{number}
+      try {
+        await CloudFunctionsService.instance.registerUser(
+          firstName: _firstNameController.text.trim(),
+          lastName: _lastNameController.text.trim(),
+          phone: _phoneController.text.trim(),
+          insuranceNumber: _insuranceNumberController.text.trim(),
+        );
+      } on CloudFunctionsServiceException catch (e) {
+        debugPrint(
+          '[Register] registerUser callable failed: ${e.code} - ${e.message}',
+        );
+
+        // Handle specific callable errors
+        String message;
+        switch (e.code) {
+          case 'already-exists':
+            message = "Ce numéro d'assurance est déjà enregistré.";
+            break;
+          case 'invalid-argument':
+            message = e.message;
+            break;
+          case 'failed-precondition':
+            message = 'Erreur de cohérence. Veuillez contacter le support.';
+            break;
+          case 'unauthenticated':
+            message = 'Session expirée. Reconnectez-vous.';
+            break;
+          default:
+            message = 'Inscription échouée. Veuillez réessayer.';
+        }
+
+        // Registration is only successful when the trusted profile and
+        // insurance mapping exist. Never leave an Auth-only account behind.
+        await _rollbackIncompleteRegistration();
+
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(message), backgroundColor: AppColors.error),
+        );
+        return;
+      } catch (e) {
+        debugPrint('[Register] registerUser unexpected error: $e');
+        await _rollbackIncompleteRegistration();
+
         if (!mounted) return;
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(
-            content: Text("Ce numéro d'assurance est déjà enregistré."),
-            backgroundColor: Colors.red,
+            content: Text('Inscription échouée. Vérifiez votre connexion.'),
+            backgroundColor: AppColors.error,
           ),
         );
         return;
       }
 
-      final userCredential = await FirebaseAuth.instance
-          .createUserWithEmailAndPassword(
-            email: _emailController.text.trim(),
-            password: _passwordController.text,
+      // Step 3: Send verification email
+      try {
+        debugPrint('[Auth] Sending verification email');
+        await FirebaseAuth.instance.currentUser?.sendEmailVerification();
+        debugPrint('[Auth] Verification email sent successfully.');
+      } catch (e) {
+        final code = e is FirebaseAuthException ? e.code : 'unknown';
+        final msg = e is FirebaseAuthException
+            ? (e.message ?? e.toString())
+            : e.toString();
+        debugPrint('[Auth] sendEmailVerification failed — code: $code');
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text(
+                "Impossible d'envoyer l'e-mail de vérification : $msg",
+              ),
+              backgroundColor: AppColors.warning,
+            ),
           );
-
-      final uid = userCredential.user!.uid;
-      final fullName =
-          '${_firstNameController.text.trim()} ${_lastNameController.text.trim()}'
-              .trim();
-
-      await FirebaseFirestore.instance.collection('users').doc(uid).set({
-        'uid': uid,
-        'firstName': _firstNameController.text.trim(),
-        'lastName': _lastNameController.text.trim(),
-        'fullName': fullName,
-        'phone': _phoneController.text.trim(),
-        'email': _emailController.text.trim(),
-        'insuranceNumber': insuranceNumber,
-        'insuranceId': null,
-        'contractNumber': null,
-        'agencyCode': null,
-        'createdAt': FieldValue.serverTimestamp(),
-      });
-
-      await FirebaseFirestore.instance
-          .collection('insurance_users')
-          .doc(insuranceNumber)
-          .set({
-            'uid': uid,
-            'fullName': fullName,
-            'email': _emailController.text.trim(),
-            'phone': _phoneController.text.trim(),
-            'createdAt': FieldValue.serverTimestamp(),
-          });
+        }
+      }
 
       final prefs = await SharedPreferences.getInstance();
       await prefs.setBool(CacheKeys.rememberMe, true);
 
       if (!mounted) return;
-      context.go(RouteNames.homePath);
+      context.go(RouteNames.emailVerificationPath);
     } on FirebaseAuthException catch (e) {
       if (!mounted) return;
 
@@ -127,8 +215,9 @@ class _RegisterScreenState extends State<RegisterScreen> {
           message = 'Inscription échouée. Veuillez réessayer.';
       }
 
-      ScaffoldMessenger.of(context)
-          .showSnackBar(SnackBar(content: Text(message)));
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text(message)));
     } catch (e) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
@@ -141,418 +230,194 @@ class _RegisterScreenState extends State<RegisterScreen> {
     }
   }
 
-  // ── UI ────────────────────────────────────────────────────────────────────
-
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
+    const e2e = LocalBackendConfig.enabled && LocalBackendConfig.isE2E;
+    void returnToLogin() => popOrGo(context, RouteNames.loginPath);
 
-    return AnnotatedRegion<SystemUiOverlayStyle>(
-      value: const SystemUiOverlayStyle(
-        statusBarColor: Colors.transparent,
-        statusBarIconBrightness: Brightness.dark,
-        statusBarBrightness: Brightness.light,
-      ),
-      child: Scaffold(
-        backgroundColor: AppColors.background,
-        body: Stack(
-          fit: StackFit.expand,
-          children: [
-            // ── Background image ────────────────────────────────────────────
-            Image.asset(
-              'assets/images/bg_auth_axiora.jpeg',
-              fit: BoxFit.cover,
+    return AppRouteBack(
+      fallback: RouteNames.loginPath,
+      child: AuthPage(
+        title: 'Créer votre espace',
+        description: 'Préparez vos prochains constats avec Axiora.',
+        formKey: _formKey,
+        onBack: returnToLogin,
+        alternatePrompt: 'Déjà un compte ?',
+        alternateLabel: 'Se connecter',
+        onAlternate: returnToLogin,
+        fields: [
+          if (e2e) ...[
+            const Text(
+              'Utilisez votre adresse e-mail. Vous pourrez vous connecter après la création du compte.',
             ),
-
-            // ── Soft light overlay ──────────────────────────────────────────
-            Container(
-              decoration: const BoxDecoration(
-                gradient: LinearGradient(
-                  colors: [
-                    Color(0x80F4F7FB), // top — 50 %
-                    Color(0xBBF4F7FB), // mid — 73 %
-                    Color(0xDDFFFFFF), // bottom — 87 %
-                  ],
-                  begin: Alignment.topCenter,
-                  end: Alignment.bottomCenter,
-                  stops: [0.0, 0.45, 1.0],
-                ),
-              ),
+            const SizedBox(height: AppSpacing.md),
+          ] else ...[
+            const _SectionHeader(
+              icon: AuthGlyph.person,
+              label: 'Informations personnelles',
             ),
-
-            // ── Scrollable content ──────────────────────────────────────────
-            SafeArea(
-              child: SingleChildScrollView(
-                padding: const EdgeInsets.fromLTRB(24, 16, 24, 36),
-                child: Form(
-                  key: _formKey,
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [
-                      // ── Back row ──────────────────────────────────────────
-                      _BackButton(onTap: () => context.pop()),
-                      const SizedBox(height: 24),
-
-                      // ── Logo ─────────────────────────────────────────────
-                      Center(
-                        child: Container(
-                          width: 72,
-                          height: 72,
-                          decoration: BoxDecoration(
-                            borderRadius: BorderRadius.circular(18),
-                            boxShadow: [
-                              BoxShadow(
-                                color: AppColors.primary.withValues(alpha: 0.12),
-                                blurRadius: 14,
-                                offset: const Offset(0, 5),
-                              ),
-                            ],
-                          ),
-                          child: ClipRRect(
-                            borderRadius: BorderRadius.circular(18),
-                            child: Image.asset(
-                              'assets/images/logo.png',
-                              width: 72,
-                              height: 72,
-                              fit: BoxFit.cover,
-                            ),
-                          ),
-                        ),
-                      ),
-                      const SizedBox(height: 20),
-
-                      // ── Page header (outside card) ────────────────────────
-                      Text(
-                        'Créer votre espace Axiora',
-                        style: theme.textTheme.headlineSmall?.copyWith(
-                          color: AppColors.primary,
-                          fontWeight: FontWeight.w800,
-                          letterSpacing: -0.3,
-                        ),
-                      ),
-                      const SizedBox(height: 6),
-                      Text(
-                        'Quelques informations suffisent pour préparer vos constats.',
-                        style: theme.textTheme.bodyMedium?.copyWith(
-                          color: AppColors.textSecondary,
-                          height: 1.5,
-                        ),
-                      ),
-                      const SizedBox(height: 24),
-
-                      // ── Form card ─────────────────────────────────────────
-                      Container(
-                        decoration: BoxDecoration(
-                          color: Colors.white,
-                          borderRadius: BorderRadius.circular(28),
-                          boxShadow: [
-                            BoxShadow(
-                              color: AppColors.primary.withValues(alpha: 0.08),
-                              blurRadius: 32,
-                              offset: const Offset(0, 8),
-                            ),
-                          ],
-                        ),
-                        padding: const EdgeInsets.fromLTRB(24, 28, 24, 28),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.stretch,
-                          children: [
-                            // ── Section 1: Informations personnelles ──────────
-                            const _SectionHeader(
-                              icon: Icons.person_outline_rounded,
-                              label: 'Informations personnelles',
-                            ),
-                            const SizedBox(height: 14),
-
-                            Row(
-                              children: [
-                                Expanded(
-                                  child: AppTextInput(
-                                    label: 'Prénom',
-                                    controller: _firstNameController,
-                                    validator: (v) => Validators.requiredField(
-                                      v,
-                                      label: 'Prénom',
-                                    ),
-                                  ),
-                                ),
-                                const SizedBox(width: 10),
-                                Expanded(
-                                  child: AppTextInput(
-                                    label: 'Nom',
-                                    controller: _lastNameController,
-                                    validator: (v) => Validators.requiredField(
-                                      v,
-                                      label: 'Nom',
-                                    ),
-                                  ),
-                                ),
-                              ],
-                            ),
-                            const SizedBox(height: 12),
-
-                            AppTextInput(
-                              label: 'Téléphone',
-                              controller: _phoneController,
-                              keyboardType: TextInputType.phone,
-                              prefixIcon: Icons.phone_outlined,
-                              hint: '+216 00 000 000',
-                              validator: Validators.phone,
-                            ),
-                            const SizedBox(height: 12),
-
-                            AppTextInput(
-                              label: 'Email',
-                              controller: _emailController,
-                              keyboardType: TextInputType.emailAddress,
-                              prefixIcon: Icons.email_outlined,
-                              hint: 'exemple@email.com',
-                              validator: Validators.email,
-                            ),
-
-                            // ── Section 2: Assurance ──────────────────────────
-                            const _SectionDivider(),
-
-                            const _SectionHeader(
-                              icon: Icons.shield_outlined,
-                              label: 'Assurance',
-                            ),
-                            const SizedBox(height: 14),
-
-                            AppTextInput(
-                              label: "Numéro d'assurance",
-                              controller: _insuranceNumberController,
-                              prefixIcon: Icons.badge_outlined,
-                              hint: 'INS-2026-0001',
-                              validator: (v) => Validators.requiredField(
-                                v,
-                                label: "Numéro d'assurance",
-                              ),
-                            ),
-
-                            // ── Section 3: Sécurité du compte ─────────────────
-                            const _SectionDivider(),
-
-                            const _SectionHeader(
-                              icon: Icons.lock_outline_rounded,
-                              label: 'Sécurité du compte',
-                            ),
-                            const SizedBox(height: 14),
-
-                            AppTextInput(
-                              label: 'Mot de passe',
-                              controller: _passwordController,
-                              obscureText: true,
-                              prefixIcon: Icons.lock_outline,
-                              validator: Validators.password,
-                            ),
-                            const SizedBox(height: 12),
-
-                            AppTextInput(
-                              label: 'Confirmer le mot de passe',
-                              controller: _confirmPasswordController,
-                              obscureText: true,
-                              prefixIcon: Icons.lock_reset_outlined,
-                              validator: (v) => Validators.confirmPassword(
-                                v,
-                                _passwordController.text,
-                              ),
-                            ),
-
-                            const SizedBox(height: 28),
-
-                            // ── Primary action ────────────────────────────────
-                            SizedBox(
-                              height: 54,
-                              child: DecoratedBox(
-                                decoration: BoxDecoration(
-                                  gradient: LinearGradient(
-                                    colors: _submitting
-                                        ? [
-                                            const Color(0xFFB0BEC5),
-                                            const Color(0xFF90A4AE),
-                                          ]
-                                        : [
-                                            const Color(0xFF1769AA),
-                                            const Color(0xFF0B2D4D),
-                                          ],
-                                    begin: Alignment.centerLeft,
-                                    end: Alignment.centerRight,
-                                  ),
-                                  borderRadius: BorderRadius.circular(14),
-                                ),
-                                child: ElevatedButton(
-                                  onPressed: _submitting ? null : _submit,
-                                  style: ElevatedButton.styleFrom(
-                                    backgroundColor: Colors.transparent,
-                                    foregroundColor: Colors.white,
-                                    shadowColor: Colors.transparent,
-                                    elevation: 0,
-                                    shape: RoundedRectangleBorder(
-                                      borderRadius: BorderRadius.circular(14),
-                                    ),
-                                    textStyle: const TextStyle(
-                                      fontFamily: 'Inter',
-                                      fontSize: 15,
-                                      fontWeight: FontWeight.w600,
-                                      letterSpacing: 0.3,
-                                    ),
-                                  ),
-                                  child: Text(
-                                    _submitting
-                                        ? 'Création…'
-                                        : 'Créer mon compte',
-                                  ),
-                                ),
-                              ),
-                            ),
-                            const SizedBox(height: 20),
-
-                            // ── Inline link → login ───────────────────────────
-                            Center(
-                              child: Wrap(
-                                alignment: WrapAlignment.center,
-                                crossAxisAlignment: WrapCrossAlignment.center,
-                                children: [
-                                  Text(
-                                    'Déjà un compte ? ',
-                                    style: theme.textTheme.bodySmall?.copyWith(
-                                      color: AppColors.textSecondary,
-                                    ),
-                                  ),
-                                  GestureDetector(
-                                    onTap: () => context.pop(),
-                                    child: Text(
-                                      'Se connecter',
-                                      style: theme.textTheme.bodySmall
-                                          ?.copyWith(
-                                            color: AppColors.trustBlue,
-                                            fontWeight: FontWeight.w700,
-                                          ),
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-
-                      const SizedBox(height: 32),
-                    ],
-                  ),
-                ),
-              ),
+            const SizedBox(height: AppSpacing.sm),
+            _nameFields(),
+            const SizedBox(height: AppSpacing.sm),
+            AuthField(
+              label: 'Téléphone',
+              controller: _phoneController,
+              keyboardType: TextInputType.phone,
+              icon: AuthGlyph.phone,
+              hint: '+216 00 000 000',
+              validator: Validators.phone,
+            ),
+            const SizedBox(height: AppSpacing.sm),
+          ],
+          AuthField(
+            label: 'Adresse e-mail',
+            controller: _emailController,
+            keyboardType: TextInputType.emailAddress,
+            icon: AuthGlyph.mail,
+            hint: 'exemple@email.com',
+            validator: Validators.email,
+          ),
+          if (!e2e) ...[
+            const _SectionSeparator(),
+            const _SectionHeader(icon: AuthGlyph.shield, label: 'Assurance'),
+            const SizedBox(height: AppSpacing.sm),
+            AuthField(
+              label: "Numéro d'assurance",
+              controller: _insuranceNumberController,
+              icon: AuthGlyph.card,
+              hint: 'INS-2026-0001',
+              validator: (value) =>
+                  Validators.requiredField(value, label: "Numéro d'assurance"),
             ),
           ],
-        ),
-      ),
-    );
-  }
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Back button — compact icon + label
-// ─────────────────────────────────────────────────────────────────────────────
-
-class _BackButton extends StatelessWidget {
-  const _BackButton({required this.onTap});
-
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    return GestureDetector(
-      onTap: onTap,
-      behavior: HitTestBehavior.opaque,
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Container(
-            width: 36,
-            height: 36,
-            decoration: BoxDecoration(
-              color: Colors.white,
-              borderRadius: BorderRadius.circular(10),
-              boxShadow: [
-                BoxShadow(
-                  color: AppColors.primary.withValues(alpha: 0.10),
-                  blurRadius: 10,
-                  offset: const Offset(0, 3),
-                ),
-              ],
-            ),
-            alignment: Alignment.center,
-            child: const Icon(
-              Icons.arrow_back_ios_new_rounded,
-              size: 15,
-              color: AppColors.primary,
-            ),
+          const _SectionSeparator(),
+          const _SectionHeader(
+            icon: AuthGlyph.lock,
+            label: 'Sécurité du compte',
           ),
-          const SizedBox(width: 10),
-          Text(
-            'Retour',
-            style: Theme.of(context).textTheme.labelMedium?.copyWith(
-              color: AppColors.primary,
-              fontWeight: FontWeight.w600,
-            ),
+          const SizedBox(height: AppSpacing.sm),
+          AuthField(
+            label: 'Mot de passe',
+            controller: _passwordController,
+            obscureText: _hidePassword,
+            icon: AuthGlyph.lock,
+            visibilityTooltip: _hidePassword
+                ? 'Afficher le mot de passe'
+                : 'Masquer le mot de passe',
+            onToggleVisibility: () =>
+                setState(() => _hidePassword = !_hidePassword),
+            validator: e2e
+                ? (value) =>
+                      value == null || value.length < 12 || value.length > 128
+                      ? 'Utilisez 12 à 128 caractères'
+                      : null
+                : Validators.password,
+          ),
+          const SizedBox(height: AppSpacing.sm),
+          AuthField(
+            label: 'Confirmer le mot de passe',
+            controller: _confirmPasswordController,
+            obscureText: _hideConfirmation,
+            icon: AuthGlyph.lockCheck,
+            visibilityTooltip: _hideConfirmation
+                ? 'Afficher la confirmation'
+                : 'Masquer la confirmation',
+            onToggleVisibility: () =>
+                setState(() => _hideConfirmation = !_hideConfirmation),
+            validator: (value) =>
+                Validators.confirmPassword(value, _passwordController.text),
+          ),
+          const SizedBox(height: AppSpacing.lg),
+          AuthSubmitButton(
+            label: 'Créer mon compte',
+            progressLabel: 'Création…',
+            submitting: _submitting,
+            onPressed: _submit,
           ),
         ],
       ),
     );
   }
-}
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Section header — icon chip + label
-// ─────────────────────────────────────────────────────────────────────────────
+  Widget _nameFields() {
+    final firstName = AuthField(
+      label: 'Prénom',
+      controller: _firstNameController,
+      validator: (value) => Validators.requiredField(value, label: 'Prénom'),
+    );
+    final lastName = AuthField(
+      label: 'Nom',
+      controller: _lastNameController,
+      validator: (value) => Validators.requiredField(value, label: 'Nom'),
+    );
+
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final minimumPairWidth = MediaQuery.textScalerOf(context).scale(160);
+        if (constraints.maxWidth < minimumPairWidth) {
+          return Column(
+            children: [
+              firstName,
+              const SizedBox(height: AppSpacing.sm),
+              lastName,
+            ],
+          );
+        }
+        return Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Expanded(child: firstName),
+            const SizedBox(width: AppSpacing.sm),
+            Expanded(child: lastName),
+          ],
+        );
+      },
+    );
+  }
+}
 
 class _SectionHeader extends StatelessWidget {
   const _SectionHeader({required this.icon, required this.label});
 
-  final IconData icon;
+  final AuthGlyph icon;
   final String label;
 
   @override
-  Widget build(BuildContext context) {
-    return Row(
+  Widget build(BuildContext context) => Semantics(
+    header: true,
+    child: Row(
       children: [
         Container(
-          width: 28,
-          height: 28,
-          decoration: BoxDecoration(
-            color: AppColors.primaryLight,
-            borderRadius: BorderRadius.circular(8),
+          width: 32,
+          height: 32,
+          decoration: const BoxDecoration(
+            color: Color(0x809AC3F3),
+            borderRadius: BorderRadius.all(Radius.circular(AppRadius.input)),
           ),
           alignment: Alignment.center,
-          child: Icon(icon, size: 15, color: AppColors.primary),
+          child: AuthIcon(icon, size: 18, color: AppColors.deepBlue),
         ),
-        const SizedBox(width: 10),
-        Text(
-          label,
-          style: Theme.of(context).textTheme.labelLarge?.copyWith(
-            color: AppColors.primary,
-            fontWeight: FontWeight.w700,
-            letterSpacing: 0.1,
+        const SizedBox(width: AppSpacing.sm),
+        Expanded(
+          child: Text(
+            label,
+            style: Theme.of(context).textTheme.titleSmall?.copyWith(
+              color: AppColors.deepBlue,
+              fontWeight: FontWeight.w700,
+            ),
           ),
         ),
       ],
-    );
-  }
+    ),
+  );
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Visual divider between sections
-// ─────────────────────────────────────────────────────────────────────────────
-
-class _SectionDivider extends StatelessWidget {
-  const _SectionDivider();
+class _SectionSeparator extends StatelessWidget {
+  const _SectionSeparator();
 
   @override
-  Widget build(BuildContext context) {
-    return const Padding(
-      padding: EdgeInsets.symmetric(vertical: 20),
-      child: Divider(height: 1),
-    );
-  }
+  Widget build(BuildContext context) => const Padding(
+    padding: EdgeInsets.symmetric(vertical: AppSpacing.md),
+    child: Divider(height: 1, color: Color(0x40809FBF)),
+  );
 }

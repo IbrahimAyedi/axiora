@@ -1,21 +1,20 @@
-import 'dart:io';
-
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
-import 'package:image_picker/image_picker.dart';
 
 import '../../../../app/router/route_names.dart';
 import '../../../../app/theme/app_colors.dart';
-import '../../../../core/models/ocr_result.dart';
+import '../../../../core/models/insurance_scan_origin.dart';
+import '../../../../core/models/insurance_profile.dart';
 import '../../../../core/providers/app_session_provider.dart';
-import '../../../../core/providers/ocr_provider.dart';
-import '../../../../core/services/ocr_text_cleaner.dart';
+import '../../../../core/services/insurance_summary_mapper.dart';
+import '../../../../core/services/local_backend.dart';
+import '../../../../core/utils/ocr_date_parser.dart';
 import '../../../../core/utils/validators.dart';
 import '../../../../core/widgets/app_button.dart';
+import '../../../../core/widgets/app_badge.dart';
 import '../../../../core/widgets/app_page_scaffold.dart';
 import '../../../../core/widgets/app_text_input.dart';
-import '../../../../core/widgets/insurance_number_update_dialog.dart';
 import '../../../../core/widgets/section_card.dart';
 
 // screen mte3 insurance information
@@ -32,28 +31,28 @@ class _InsuranceInfoScreenState extends ConsumerState<InsuranceInfoScreen> {
   // key mte3 form bech nvalidiw inputs
   final _formKey = GlobalKey<FormState>();
 
-  // image picker bech na5dhou assurance image men camera wala gallery
-  final ImagePicker _imagePicker = ImagePicker();
-
   // Party A — my own insurance
   // controllers mte3 assurance mte3 current user
   late final TextEditingController _insuranceNumberController;
   late final TextEditingController _companyNameController;
   late final TextEditingController _policyHolderNameController;
+  late final TextEditingController _insuredAddressController;
+  late final TextEditingController _insuredPhoneController;
+  late final TextEditingController _startDateController;
+  late final TextEditingController _endDateController;
   late final TextEditingController _policyTypeController;
 
-  // true waqt OCR mte3 Party A yekhdem
-  bool _isScanningPartyA = false;
+  bool _autoFilledFromProfile = false;
 
   // Party B target — other party insurance
   // controllers mte3 assurance mte3 other party
   late final TextEditingController _partyBInsuranceNumberController;
   late final TextEditingController _partyBCompanyNameController;
   late final TextEditingController _partyBPolicyHolderNameController;
+  late final TextEditingController _partyBInsuredAddressController;
+  late final TextEditingController _partyBStartDateController;
+  late final TextEditingController _partyBEndDateController;
   late final TextEditingController _partyBPolicyTypeController;
-
-  // true waqt OCR mte3 Party B yekhdem
-  bool _isScanningPartyB = false;
 
   @override
   void initState() {
@@ -72,39 +71,89 @@ class _InsuranceInfoScreenState extends ConsumerState<InsuranceInfoScreen> {
     // n3abbiw fields mte3 Party A mel draft, sinon mel profile
     final partyASnap =
         constat?.partyAInsuranceSnapshot ?? constat?.insuranceSnapshot;
+
+    // Track whether we auto-filled from the saved profile (no existing draft snap)
+    if (partyASnap == null && profile != null) {
+      _autoFilledFromProfile = true;
+    }
     _insuranceNumberController = TextEditingController(
-      text:
-          partyASnap?['insuranceNumber'] as String? ??
-          profile?.insuranceNumber ??
-          '',
+      text: InsuranceSummaryMapper.contractNumber(
+        partyASnap,
+        fallback: profile,
+      ),
     );
     _companyNameController = TextEditingController(
-      text: partyASnap?['companyName'] as String? ?? profile?.companyName ?? '',
+      text: InsuranceSummaryMapper.companyName(partyASnap, fallback: profile),
     );
     _policyHolderNameController = TextEditingController(
-      text:
-          partyASnap?['policyHolderName'] as String? ??
-          profile?.policyHolderName ??
-          '',
+      text: InsuranceSummaryMapper.insuredFullName(
+        partyASnap,
+        fallback: profile,
+      ),
+    );
+    final storedAddressA = constat?.officialForm.partyA.insuredAddress ?? '';
+    final storedAddressB = constat?.officialForm.partyB.insuredAddress ?? '';
+    _insuredAddressController = TextEditingController(
+      text: storedAddressA.trim().isNotEmpty
+          ? storedAddressA
+          : InsuranceSummaryMapper.insuredAddress(
+              partyASnap,
+              fallback: profile,
+            ),
+    );
+    _startDateController = TextEditingController(
+      text: InsuranceSummaryMapper.startDate(partyASnap, fallback: profile),
+    );
+    _endDateController = TextEditingController(
+      text: InsuranceSummaryMapper.endDate(partyASnap, fallback: profile),
     );
     _policyTypeController = TextEditingController(
-      text: partyASnap?['policyType'] as String? ?? profile?.policyType ?? '',
+      text: InsuranceSummaryMapper.contractType(partyASnap, fallback: profile),
     );
 
     // Party B: from partyBTargetInsuranceSnapshot if already filled
     // n3abbiw fields mte3 Party B ken deja mawjoudin fil draft
-    final partyBSnap = constat?.partyBTargetInsuranceSnapshot;
+    final partyA = constat?.officialForm.partyA;
+    _insuredPhoneController = TextEditingController(
+      text: partyA?.insuredPhoneNumber ?? session.currentUser.phoneNumber,
+    );
+    final partyB = constat?.officialForm.partyB;
+    final partyBSnap =
+        constat?.partyBTargetInsuranceSnapshot ??
+        (partyB == null
+            ? null
+            : {
+                'contractNumber': partyB.insuranceNumber,
+                'companyName': partyB.companyName,
+                'insuredFullName':
+                    '${partyB.insuredFirstName} ${partyB.insuredLastName}'
+                        .trim(),
+                'insuredAddress': partyB.insuredAddress,
+                'startDate': partyB.insuranceValidFrom?.toIso8601String(),
+                'endDate': partyB.insuranceValidTo?.toIso8601String(),
+              });
     _partyBInsuranceNumberController = TextEditingController(
-      text: partyBSnap?['insuranceNumber'] as String? ?? '',
+      text: InsuranceSummaryMapper.contractNumber(partyBSnap),
     );
     _partyBCompanyNameController = TextEditingController(
-      text: partyBSnap?['companyName'] as String? ?? '',
+      text: InsuranceSummaryMapper.companyName(partyBSnap),
     );
     _partyBPolicyHolderNameController = TextEditingController(
-      text: partyBSnap?['policyHolderName'] as String? ?? '',
+      text: InsuranceSummaryMapper.insuredFullName(partyBSnap),
+    );
+    _partyBInsuredAddressController = TextEditingController(
+      text: storedAddressB.trim().isNotEmpty
+          ? storedAddressB
+          : InsuranceSummaryMapper.insuredAddress(partyBSnap),
+    );
+    _partyBStartDateController = TextEditingController(
+      text: InsuranceSummaryMapper.startDate(partyBSnap),
+    );
+    _partyBEndDateController = TextEditingController(
+      text: InsuranceSummaryMapper.endDate(partyBSnap),
     );
     _partyBPolicyTypeController = TextEditingController(
-      text: partyBSnap?['policyType'] as String? ?? '',
+      text: InsuranceSummaryMapper.contractType(partyBSnap),
     );
   }
 
@@ -114,316 +163,181 @@ class _InsuranceInfoScreenState extends ConsumerState<InsuranceInfoScreen> {
     _insuranceNumberController.dispose();
     _companyNameController.dispose();
     _policyHolderNameController.dispose();
+    _insuredAddressController.dispose();
+    _insuredPhoneController.dispose();
+    _startDateController.dispose();
+    _endDateController.dispose();
     _policyTypeController.dispose();
     _partyBInsuranceNumberController.dispose();
     _partyBCompanyNameController.dispose();
     _partyBPolicyHolderNameController.dispose();
+    _partyBInsuredAddressController.dispose();
+    _partyBStartDateController.dispose();
+    _partyBEndDateController.dispose();
     _partyBPolicyTypeController.dispose();
     super.dispose();
   }
 
   // tsajel assurance info w temchi lel photos/damage step
-  void _continueToPhotos() {
+  Future<void> _continueToPhotos() async {
     // nvalidiw form
     if (!_formKey.currentState!.validate()) return;
 
     // nsajlou Party A w Party B assurance data fi active constat
-    ref
+    await ref
         .read(appSessionProvider.notifier)
         .saveConstatInsuranceDraft(
           insuranceNumber: _insuranceNumberController.text.trim(),
           companyName: _companyNameController.text.trim(),
           policyHolderName: _policyHolderNameController.text.trim(),
+          insuredAddress: _insuredAddressController.text.trim(),
+          insuredPhoneNumber: _insuredPhoneController.text.trim(),
+          startDate: _startDateController.text.trim(),
+          endDate: _endDateController.text.trim(),
           policyType: _policyTypeController.text.trim(),
           partyBInsuranceNumber: _partyBInsuranceNumberController.text.trim(),
           partyBCompanyName: _partyBCompanyNameController.text.trim(),
           partyBPolicyHolderName: _partyBPolicyHolderNameController.text.trim(),
+          partyBInsuredAddress: _partyBInsuredAddressController.text.trim(),
+          partyBStartDate: _partyBStartDateController.text.trim(),
+          partyBEndDate: _partyBEndDateController.text.trim(),
           partyBPolicyType: _partyBPolicyTypeController.text.trim(),
         );
+
+    if (!mounted) return;
 
     // nemchiw lel photos and damage screen
     context.push(RouteNames.photosDamagePath);
   }
 
-  // ── Scan helpers ────────────────────────────────────────────────────────────
-
-  // t5alli user ya5tar camera wala gallery
-  Future<void> _chooseImageSource({required bool isPartyA}) async {
-    // nsakrou keyboard ken mawjoud
+  Future<void> _openInsuranceScanner(InsuranceScanOrigin origin) async {
     FocusScope.of(context).unfocus();
-
-    // n7ellou bottom sheet mte3 image source
-    final source = await showModalBottomSheet<ImageSource>(
-      context: context,
-      builder: (context) => const _AssuranceSourceSheet(),
+    final partyA = origin == InsuranceScanOrigin.constatPartyA;
+    final existingFields = <String, String>{
+      'contractNumber':
+          (partyA
+                  ? _insuranceNumberController
+                  : _partyBInsuranceNumberController)
+              .text
+              .trim(),
+      'companyName':
+          (partyA ? _companyNameController : _partyBCompanyNameController).text
+              .trim(),
+      'insuredFullName':
+          (partyA
+                  ? _policyHolderNameController
+                  : _partyBPolicyHolderNameController)
+              .text
+              .trim(),
+      'insuredAddress':
+          (partyA ? _insuredAddressController : _partyBInsuredAddressController)
+              .text
+              .trim(),
+      'startDate': (partyA ? _startDateController : _partyBStartDateController)
+          .text
+          .trim(),
+      'endDate': (partyA ? _endDateController : _partyBEndDateController).text
+          .trim(),
+      'contractType':
+          (partyA ? _policyTypeController : _partyBPolicyTypeController).text
+              .trim(),
+    };
+    ref.read(appSessionProvider.notifier).clearTemporaryInsuranceScan();
+    final confirmed = await context.push<InsuranceProfile>(
+      RouteNames.scanAssurancePath,
+      extra: (origin: origin.name, existingFields: existingFields),
     );
-
-    // ken user cancel, nوقفou
-    if (!mounted || source == null) return;
-
-    // nebdew scan assurance
-    await _scanAssurance(source, isPartyA: isPartyA);
-  }
-
-  // ta3mel OCR scan lel assurance image
-  Future<void> _scanAssurance(
-    ImageSource source, {
-    required bool isPartyA,
-  }) async {
-    // nمنعو double scan
-    if (isPartyA && _isScanningPartyA) return;
-    if (!isPartyA && _isScanningPartyB) return;
-
-    // njibou OCR service
-    final ocrService = ref.read(ocrServiceProvider);
-
-    // nbadlou scanning state حسب Party A wala Party B
+    if (confirmed == null || !mounted) return;
     setState(() {
-      if (isPartyA) {
-        _isScanningPartyA = true;
-      } else {
-        _isScanningPartyB = true;
+      final contractNumber = confirmed.contractNumber;
+      final companyName = confirmed.companyName;
+      final insuredName = confirmed.insuredFullName ?? '';
+      final insuredAddress = confirmed.insuredAddress ?? '';
+      final startDate =
+          confirmed.startDate?.toIso8601String().split('T').first ?? '';
+      final endDate =
+          confirmed.endDate?.toIso8601String().split('T').first ?? '';
+      final contractType = confirmed.contractType ?? '';
+      if (origin == InsuranceScanOrigin.constatPartyA) {
+        _insuranceNumberController.text = contractNumber;
+        _companyNameController.text = companyName;
+        _policyHolderNameController.text = insuredName;
+        _insuredAddressController.text = insuredAddress;
+        _startDateController.text = startDate;
+        _endDateController.text = endDate;
+        _policyTypeController.text = contractType;
+      } else if (origin == InsuranceScanOrigin.constatPartyB) {
+        _partyBInsuranceNumberController.text = contractNumber;
+        _partyBCompanyNameController.text = companyName;
+        _partyBPolicyHolderNameController.text = insuredName;
+        _partyBInsuredAddressController.text = insuredAddress;
+        _partyBStartDateController.text = startDate;
+        _partyBEndDateController.text = endDate;
+        _partyBPolicyTypeController.text = contractType;
       }
     });
-
-    try {
-      // na5dhou image men camera wala gallery
-      final pickedFile = await _imagePicker.pickImage(
-        source: source,
-        imageQuality: 90,
-      );
-      if (!mounted) return;
-
-      // ken user cancel image picker
-      if (pickedFile == null) {
-        setState(() {
-          if (isPartyA) {
-            _isScanningPartyA = false;
-          } else {
-            _isScanningPartyB = false;
-          }
-        });
-        return;
-      }
-
-      // ML Kit ya9ra text men assurance image
-      final rawOcrResult = await ocrService.recognizeFromFile(
-        File(pickedFile.path),
-      );
-
-      // clean OCR text before parsing (fixes common character errors)
-      final ocrResult = OcrTextCleaner.clean(rawOcrResult);
-
-      // nparsew cleaned OCR result l InsuranceDocumentData
-      final insuranceData = ocrService.parseInsuranceDocument(ocrResult);
-      if (!mounted) return;
-
-      // ncheckiw ken OCR l9a assurance info
-      final hasInfo =
-          _hasText(insuranceData.insuranceNumber) ||
-          _hasText(insuranceData.companyName) ||
-          _hasText(insuranceData.policyHolderName) ||
-          _hasText(insuranceData.policyType);
-
-      if (isPartyA) {
-        // n3abbiw fields mte3 Party A
-        _applyToPartyA(insuranceData);
-
-        // Only offer profile update for Party A
-        // ken scan jey men assurance mte3i, n9ترحو update profile insurance number
-        if (_hasText(insuranceData.insuranceNumber)) {
-          await _maybePromptProfileInsuranceUpdate(
-            insuranceData.insuranceNumber!,
-          );
-        }
-      } else {
-        // n3abbiw fields mte3 Party B
-        _applyToPartyB(insuranceData);
-
-        // Never offer profile update for other party assurance
-      }
-
-      // message حسب result w confidence
-      final message = hasInfo
-          ? insuranceData.confidence >= 0.75
-                ? 'Assurance scanned successfully'
-                : 'Assurance scanned partially. Please verify missing fields.'
-          : 'OCR completed, but no insurance information was detected.';
-
-      // nwarriw feedback lel user
-      if (mounted) {
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(SnackBar(content: Text(message)));
-      }
-    } catch (_) {
-      // ken OCR scan tfشل
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('Could not scan assurance. Please try again.'),
-        ),
-      );
-    } finally {
-      // nرجعou scanning false
-      if (mounted) {
-        setState(() {
-          if (isPartyA) {
-            _isScanningPartyA = false;
-          } else {
-            _isScanningPartyB = false;
-          }
-        });
-      }
-    }
   }
-
-  // t3abbi Party A fields b data extracted mel assurance
-  void _applyToPartyA(InsuranceDocumentData data) {
-    _fill(_insuranceNumberController, data.insuranceNumber);
-    _fill(_companyNameController, data.companyName);
-    _fill(_policyHolderNameController, data.policyHolderName);
-    _fill(_policyTypeController, data.policyType);
-  }
-
-  // t3abbi Party B fields b data extracted mel assurance
-  void _applyToPartyB(InsuranceDocumentData data) {
-    _fill(_partyBInsuranceNumberController, data.insuranceNumber);
-    _fill(_partyBCompanyNameController, data.companyName);
-    _fill(_partyBPolicyHolderNameController, data.policyHolderName);
-    _fill(_partyBPolicyTypeController, data.policyType);
-  }
-
-  // t3abbi controller ken value mahech fergha
-  bool _fill(TextEditingController c, String? value) {
-    final t = value?.trim();
-    if (t == null || t.isEmpty) return false;
-    c.value = TextEditingValue(
-      text: t,
-      selection: TextSelection.collapsed(offset: t.length),
-    );
-    return true;
-  }
-
-  // true ken string mahech null w mahech fergha
-  bool _hasText(String? v) => v != null && v.trim().isNotEmpty;
-
-  // t9ترح update profile insurance number ken scanned number يختلف
-  Future<void> _maybePromptProfileInsuranceUpdate(String scannedNumber) async {
-    final session = ref.read(appSessionProvider);
-
-    // insurance number actuel fil profile
-    final current = session.currentUser.insuranceNumber;
-
-    // scanned number men OCR
-    final trimmed = scannedNumber.trim();
-
-    // ken profile ma fihouch insurance number, n9ترحو save
-    if (current == null || current.isEmpty) {
-      final ok = await showDialog<bool>(
-        context: context,
-        builder: (_) => InsuranceNumberUpdateDialog(
-          currentInsuranceNumber: null,
-          scannedInsuranceNumber: trimmed,
-        ),
-      );
-      if (ok == true && mounted) await _updateProfileInsuranceNumber(trimmed);
-      return;
-    }
-
-    // ken number kif kif, nwarriw message
-    if (current == trimmed) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text('Insurance number matches your profile.'),
-            duration: Duration(seconds: 2),
-          ),
-        );
-      }
-      return;
-    }
-
-    // ken number different, n9ترحو update
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (_) => InsuranceNumberUpdateDialog(
-        currentInsuranceNumber: current,
-        scannedInsuranceNumber: trimmed,
-      ),
-    );
-    if (ok == true && mounted) await _updateProfileInsuranceNumber(trimmed);
-  }
-
-  // tupdate insurance number fi profile w insurance_users lookup
-  Future<void> _updateProfileInsuranceNumber(String number) async {
-    try {
-      final ok = await ref
-          .read(appSessionProvider.notifier)
-          .updateProfileInsuranceNumber(number);
-      if (!mounted) return;
-
-      // feedback lel user
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(
-            ok
-                ? 'Profile insurance number updated successfully.'
-                : 'Insurance number already registered.',
-          ),
-          backgroundColor: ok ? Colors.green : Colors.red,
-        ),
-      );
-    } catch (_) {
-      // error message ken update profile tfشل
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('Failed to update profile. Please try again.'),
-          backgroundColor: Colors.red,
-        ),
-      );
-    }
-  }
-
   // ── Build ────────────────────────────────────────────────────────────────────
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-
-    // true ken app fi dark mode
     final isDark = theme.brightness == Brightness.dark;
+
+    // Reactive: re-evaluated every time the session updates (e.g. after the
+    // user saves a new endDate in the insurance profile screen and comes back).
+    final session = ref.watch(appSessionProvider);
+    final profile = session.mainInsuranceProfile;
+    final isExpiredFromProfile =
+        _autoFilledFromProfile &&
+        profile != null &&
+        profile.endDate != null &&
+        profile.endDate!.isBefore(DateTime.now());
 
     return AppPageScaffold(
       title: 'Assurance',
       subtitle: 'Informations assurance',
       currentStep: 5,
-      totalSteps: 8,
+      totalSteps: 9,
       body: Form(
         key: _formKey,
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
+            if (_autoFilledFromProfile && !isExpiredFromProfile) ...[
+              _InfoBanner(
+                message:
+                    'Ces informations proviennent de votre profil assurance. Vous pouvez les modifier pour ce constat.',
+              ),
+              const SizedBox(height: 12),
+            ],
+            if (isExpiredFromProfile) ...[
+              _ExpiredBlockingBanner(
+                onUpdate: () => context.push(RouteNames.insuranceProfilePath),
+              ),
+              const SizedBox(height: 12),
+            ],
             // ── Section 1: My insurance ──────────────────────────────────
             // section mte3 assurance Party A
             _InsuranceSectionCard(
               icon: Icons.shield_outlined,
               title: 'Mon assurance',
+              party: 'A',
               subtitle: 'Scannez ou saisissez vos informations d\'assurance.',
-              accentColor: const Color(0xFF1565C0),
+              accentColor: AppColors.vehicleA,
               isDark: isDark,
               theme: theme,
-              isScanning: _isScanningPartyA,
-              isScanned:
+              isScanning: false,
+              hasDetails:
                   _insuranceNumberController.text.trim().isNotEmpty ||
                   _companyNameController.text.trim().isNotEmpty,
               scanLabel: 'Scanner mon attestation',
-              onScan: () => _chooseImageSource(isPartyA: true),
+              onScan: () =>
+                  _openInsuranceScanner(InsuranceScanOrigin.constatPartyA),
               child: Column(
                 children: [
                   AppTextInput(
-                    label: 'Numéro d\'assurance',
+                    label: 'Numéro de contrat d’assurance A',
                     controller: _insuranceNumberController,
                     validator: (v) => Validators.requiredField(
                       v,
@@ -443,15 +357,54 @@ class _InsuranceInfoScreenState extends ConsumerState<InsuranceInfoScreen> {
                   const SizedBox(height: 14),
 
                   AppTextInput(
-                    label: 'Nom du souscripteur',
+                    label: 'Nom complet de l’assuré',
                     controller: _policyHolderNameController,
+                    validator: (value) =>
+                        (value ?? '').trim().split(RegExp(r'\s+')).length < 2
+                        ? 'Saisissez le prénom et le nom de l’assuré.'
+                        : null,
                   ),
                   const SizedBox(height: 14),
-
                   AppTextInput(
-                    label: 'Type de contrat',
-                    controller: _policyTypeController,
+                    label: 'Téléphone de l’assuré',
+                    controller: _insuredPhoneController,
+                    keyboardType: TextInputType.phone,
                     hint: 'Optionnel',
+                    validator: (value) {
+                      final phone = (value ?? '').trim();
+                      if (phone.isEmpty) return null;
+                      return phone.length < 6
+                          ? 'Numero de telephone invalide.'
+                          : null;
+                    },
+                  ),
+                  const SizedBox(height: 14),
+                  AppTextInput(
+                    label: 'Début de validité',
+                    controller: _startDateController,
+                    hint: 'JJ/MM/AAAA',
+                    validator: (value) => OcrDateParser.tryParse(value) == null
+                        ? 'Saisissez une date de début valide.'
+                        : null,
+                  ),
+                  const SizedBox(height: 14),
+                  AppTextInput(
+                    label: 'Fin de validité',
+                    controller: _endDateController,
+                    hint: 'JJ/MM/AAAA',
+                    validator: (value) {
+                      final end = OcrDateParser.tryParse(value);
+                      final start = OcrDateParser.tryParse(
+                        _startDateController.text,
+                      );
+                      if (end == null) {
+                        return 'Saisissez une date de fin valide.';
+                      }
+                      if (start != null && end.isBefore(start)) {
+                        return 'La date de fin précède la date de début.';
+                      }
+                      return null;
+                    },
                   ),
                 ],
               ),
@@ -460,26 +413,34 @@ class _InsuranceInfoScreenState extends ConsumerState<InsuranceInfoScreen> {
 
             _InsuranceSectionCard(
               icon: Icons.person_search_outlined,
+              party: 'B',
               title: 'Assurance de l\'autre partie',
               subtitle:
                   'Permet d\'identifier la seconde partie et d\'envoyer une demande d\'approbation.',
-              accentColor: const Color(0xFF2E7D32),
+              accentColor: AppColors.vehicleB,
               isDark: isDark,
               theme: theme,
-              isScanning: _isScanningPartyB,
-              isScanned:
+              isScanning: false,
+              hasDetails:
                   _partyBInsuranceNumberController.text.trim().isNotEmpty ||
                   _partyBCompanyNameController.text.trim().isNotEmpty,
               scanLabel: 'Scanner l\'attestation adverse',
-              onScan: () => _chooseImageSource(isPartyA: false),
-              infoNote:
-                  'Laissez vide si l\'autre partie est inconnue — aucune demande d\'approbation ne sera créée.',
+              onScan: () =>
+                  _openInsuranceScanner(InsuranceScanOrigin.constatPartyB),
+              infoNote: LocalBackendConfig.enabled
+                  ? 'Utilisez le numéro de contrat, distinct du numéro d’attestation. La partie B sera avertie lorsque son lien avec le contrat aura été vérifié.'
+                  : 'Laissez vide si l’autre partie est inconnue.',
               child: Column(
                 children: [
                   AppTextInput(
-                    label: 'Numéro d\'assurance',
+                    label: 'Numéro de contrat d’assurance B',
                     controller: _partyBInsuranceNumberController,
-                    hint: 'Optionnel',
+                    validator: LocalBackendConfig.enabled
+                        ? (value) => Validators.requiredField(
+                            value,
+                            label: 'Numéro de contrat d’assurance B',
+                          )
+                        : null,
                   ),
                   const SizedBox(height: 14),
 
@@ -491,16 +452,21 @@ class _InsuranceInfoScreenState extends ConsumerState<InsuranceInfoScreen> {
                   const SizedBox(height: 14),
 
                   AppTextInput(
-                    label: 'Nom du souscripteur',
+                    label: 'Nom complet de l’assuré',
                     controller: _partyBPolicyHolderNameController,
                     hint: 'Optionnel',
                   ),
                   const SizedBox(height: 14),
-
                   AppTextInput(
-                    label: 'Type de contrat',
-                    controller: _partyBPolicyTypeController,
-                    hint: 'Optionnel',
+                    label: 'Début de validité',
+                    controller: _partyBStartDateController,
+                    hint: 'JJ/MM/AAAA — optionnel',
+                  ),
+                  const SizedBox(height: 14),
+                  AppTextInput(
+                    label: 'Fin de validité',
+                    controller: _partyBEndDateController,
+                    hint: 'JJ/MM/AAAA — optionnel',
                   ),
                 ],
               ),
@@ -515,7 +481,7 @@ class _InsuranceInfoScreenState extends ConsumerState<InsuranceInfoScreen> {
                   AppButton(
                     label: 'Continuer vers les photos et dégâts',
                     icon: Icons.arrow_forward_rounded,
-                    onPressed: _continueToPhotos,
+                    onPressed: isExpiredFromProfile ? null : _continueToPhotos,
                   ),
                   const SizedBox(height: 12),
 
@@ -523,7 +489,7 @@ class _InsuranceInfoScreenState extends ConsumerState<InsuranceInfoScreen> {
                     label: 'Retour aux informations véhicule',
                     icon: Icons.arrow_back_rounded,
                     variant: AppButtonVariant.secondary,
-                    onPressed: () => context.push(RouteNames.vehicleInfoPath),
+                    onPressed: () => context.pop(),
                   ),
                 ],
               ),
@@ -544,12 +510,13 @@ class _InsuranceSectionCard extends StatelessWidget {
   const _InsuranceSectionCard({
     required this.icon,
     required this.title,
+    required this.party,
     required this.subtitle,
     required this.accentColor,
     required this.isDark,
     required this.theme,
     required this.isScanning,
-    required this.isScanned,
+    required this.hasDetails,
     required this.scanLabel,
     required this.onScan,
     required this.child,
@@ -561,6 +528,7 @@ class _InsuranceSectionCard extends StatelessWidget {
 
   // title mte3 section
   final String title;
+  final String party;
 
   // subtitle mte3 section
   final String subtitle;
@@ -577,7 +545,7 @@ class _InsuranceSectionCard extends StatelessWidget {
   // true waqt OCR scan yekhdem
   final bool isScanning;
 
-  final bool isScanned;
+  final bool hasDetails;
 
   // label mte3 scan button
   final String scanLabel;
@@ -593,11 +561,6 @@ class _InsuranceSectionCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final statusColor = isScanned ? AppColors.success : AppColors.trustBlue;
-    final statusBackground = isScanned
-        ? AppColors.successLight
-        : AppColors.primaryLight;
-
     return Container(
       // decoration mte3 card
       decoration: BoxDecoration(
@@ -619,10 +582,10 @@ class _InsuranceSectionCard extends StatelessWidget {
                   width: 48,
                   height: 48,
                   decoration: BoxDecoration(
-                    color: AppColors.primaryLight,
+                    color: accentColor.withValues(alpha: .12),
                     borderRadius: BorderRadius.circular(16),
                   ),
-                  child: Icon(icon, color: AppColors.primary, size: 22),
+                  child: Icon(icon, color: accentColor, size: 22),
                 ),
                 const SizedBox(width: 14),
 
@@ -633,7 +596,7 @@ class _InsuranceSectionCard extends StatelessWidget {
                     children: [
                       // title
                       Text(
-                        title,
+                        '$party · $title',
                         style: theme.textTheme.titleSmall?.copyWith(
                           fontWeight: FontWeight.w700,
                           color: AppColors.textPrimary,
@@ -649,10 +612,13 @@ class _InsuranceSectionCard extends StatelessWidget {
                         ),
                       ),
                       const SizedBox(height: 10),
-                      _ScanStatusChip(
-                        label: isScanned ? 'Scanne' : 'Non scanne',
-                        color: statusColor,
-                        background: statusBackground,
+                      AppBadge(
+                        label: hasDetails
+                            ? 'Informations renseignées'
+                            : 'À renseigner',
+                        icon: Icons.edit_note_rounded,
+                        foregroundColor: AppColors.trustBlue,
+                        backgroundColor: AppColors.infoLight,
                       ),
                     ],
                   ),
@@ -751,66 +717,90 @@ class _InsuranceSectionCard extends StatelessWidget {
   }
 }
 
-class _ScanStatusChip extends StatelessWidget {
-  const _ScanStatusChip({
-    required this.label,
-    required this.color,
-    required this.background,
-  });
-
-  final String label;
-  final Color color;
-  final Color background;
+class _InfoBanner extends StatelessWidget {
+  const _InfoBanner({required this.message});
+  final String message;
 
   @override
   Widget build(BuildContext context) {
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
       decoration: BoxDecoration(
-        color: background,
-        borderRadius: BorderRadius.circular(999),
+        color: AppColors.infoLight,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: AppColors.info.withValues(alpha: 0.25)),
       ),
-      child: Text(
-        label,
-        style: Theme.of(context).textTheme.labelSmall?.copyWith(
-          color: color,
-          fontWeight: FontWeight.w700,
-        ),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Icon(Icons.info_outline, size: 16, color: AppColors.info),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Text(
+              message,
+              style: Theme.of(
+                context,
+              ).textTheme.bodySmall?.copyWith(color: AppColors.info),
+            ),
+          ),
+        ],
       ),
     );
   }
 }
 
-// ---------------------------------------------------------------------------
-// Image source bottom sheet
-// ---------------------------------------------------------------------------
-
-// bottom sheet bech user ya5tar camera wala gallery lel assurance image
-class _AssuranceSourceSheet extends StatelessWidget {
-  const _AssuranceSourceSheet();
+class _ExpiredBlockingBanner extends StatelessWidget {
+  const _ExpiredBlockingBanner({required this.onUpdate});
+  final VoidCallback onUpdate;
 
   @override
   Widget build(BuildContext context) {
-    return SafeArea(
-      child: Padding(
-        padding: const EdgeInsets.symmetric(vertical: 8),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            // camera option
-            ListTile(
-              leading: const Icon(Icons.photo_camera_outlined),
-              title: const Text('Prendre une photo'),
-              onTap: () => Navigator.of(context).pop(ImageSource.camera),
+    return Container(
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: AppColors.errorLight,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: AppColors.error.withValues(alpha: 0.35)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Icon(
+                Icons.error_outline_rounded,
+                size: 18,
+                color: AppColors.error,
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Text(
+                  'Votre assurance semble expirée. Veuillez mettre à jour '
+                  'votre attestation d\'assurance avant de continuer.',
+                  style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                    color: AppColors.error,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          OutlinedButton.icon(
+            onPressed: onUpdate,
+            icon: const Icon(Icons.edit_outlined, size: 15),
+            label: const Text('Mettre à jour mon assurance'),
+            style: OutlinedButton.styleFrom(
+              foregroundColor: AppColors.error,
+              side: BorderSide(color: AppColors.error.withValues(alpha: 0.5)),
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(10),
+              ),
+              padding: const EdgeInsets.symmetric(vertical: 10),
             ),
-
-            ListTile(
-              leading: const Icon(Icons.photo_library_outlined),
-              title: const Text('Choisir depuis la galerie'),
-              onTap: () => Navigator.of(context).pop(ImageSource.gallery),
-            ),
-          ],
-        ),
+          ),
+        ],
       ),
     );
   }

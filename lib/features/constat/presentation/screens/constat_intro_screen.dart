@@ -15,24 +15,25 @@ class ConstatIntroScreen extends StatelessWidget {
       title: 'Constat en ligne',
 
       // subtitle mte3 screen
-      subtitle: 'Guided accident declaration',
+      subtitle: 'Déclaration guidée',
+      currentStep: 1,
 
       // icon mte3 intro
       icon: Icons.assignment_outlined,
 
       // description tفسر chnowa bech ya3mel user
       description:
-          'Start a structured accident report with the parties, vehicles, damages, and final confirmation steps already mapped in the mobile flow.',
+          'Déclarez votre accident en neuf étapes. Vous pouvez reprendre un brouillon plus tard.',
 
       // checklist mte3 steps eli user bech yet3ada bihom
       checklist: [
-        'Confirm the incident basics before entering party details.',
-        'Move through driver and vehicle information in sequence.',
-        'Finish with photos, review, and signature confirmation.',
+        'Indiquez la date, le lieu et les circonstances de l’accident.',
+        'Renseignez les conducteurs, les véhicules et les assurances.',
+        'Ajoutez les photos et le croquis avant de vérifier et de signer.',
       ],
 
       // text mte3 primary button
-      primaryLabel: 'Begin accident report',
+      primaryLabel: 'Commencer le constat',
 
       // route eli yemchi leha ki user yenzel primary button
       primaryRoute: RouteNames.accidentInfoPath,

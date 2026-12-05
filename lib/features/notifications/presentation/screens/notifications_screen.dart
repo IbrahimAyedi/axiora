@@ -1,140 +1,184 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
-import 'package:intl/intl.dart';
 
 import '../../../../app/router/route_names.dart';
 import '../../../../app/theme/app_colors.dart';
+import '../../../../app/theme/app_tokens.dart';
 import '../../../../core/models/app_notification.dart';
 import '../../../../core/providers/notifications_provider.dart';
+import '../../../../core/services/local_backend.dart';
+import '../../../../core/widgets/app_loader.dart';
 import '../../../../core/widgets/app_button.dart';
+import '../../../../core/widgets/axiora_page_header.dart';
+import '../../../../core/widgets/app_badge.dart';
+import '../../../../core/widgets/app_route_back.dart';
+import '../../../../core/widgets/axiora_main_navigation.dart';
+import '../../../../core/widgets/axiora_reveal.dart';
+import '../../../../core/widgets/empty_state.dart';
+import '../../../history/presentation/widgets/party_b_invitation.dart';
 
-class NotificationsScreen extends ConsumerWidget {
+class NotificationsScreen extends ConsumerStatefulWidget {
   const NotificationsScreen({super.key});
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
-    final notificationsState = ref.watch(notificationsProvider);
-    final theme = Theme.of(context);
-    final isDark = theme.brightness == Brightness.dark;
+  ConsumerState<NotificationsScreen> createState() =>
+      _NotificationsScreenState();
+}
 
-    return Scaffold(
-      appBar: AppBar(
-        automaticallyImplyLeading: true,
-        title: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            const Text('Notifications'),
-            Text(
-              notificationsState.unreadCount > 0
-                  ? '${notificationsState.unreadCount} unread'
-                  : 'All caught up',
-              style: theme.textTheme.bodySmall,
+class _NotificationsScreenState extends ConsumerState<NotificationsScreen> {
+  @override
+  void initState() {
+    super.initState();
+    if (!LocalBackendConfig.enabled) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && !ref.read(notificationsProvider).isLoading) {
+        ref.read(notificationsProvider.notifier).loadNotifications();
+      }
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final inbox = ref.watch(notificationsProvider);
+    final notifier = ref.read(notificationsProvider.notifier);
+
+    return AppRouteBack(
+      fallback: RouteNames.homePath,
+      child: Scaffold(
+        bottomNavigationBar: AxioraMainNavigation(
+          currentPath: RouteNames.notificationsPath,
+          unreadCount: inbox.unreadCount,
+        ),
+        appBar: AppBar(
+          title: const Text('Notifications'),
+          leading: const AppRouteBackButton(fallback: RouteNames.homePath),
+          actions: [
+            IconButton(
+              tooltip: 'Actualiser',
+              icon: const Icon(Icons.refresh_rounded),
+              onPressed: notifier.loadNotifications,
             ),
           ],
         ),
-        actions: [
-          if (notificationsState.unreadCount > 0)
-            TextButton(
-              onPressed: () {
-                ref.read(notificationsProvider.notifier).markAllAsRead();
-              },
-              child: const Text('Mark all read'),
+        body: SafeArea(
+          child: RefreshIndicator(
+            onRefresh: notifier.loadNotifications,
+            child: CustomScrollView(
+              physics: const AlwaysScrollableScrollPhysics(),
+              slivers: [
+                SliverToBoxAdapter(
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(
+                      AppSpacing.gutter,
+                      AppSpacing.xs,
+                      AppSpacing.gutter,
+                      AppSpacing.md,
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        SizedBox(
+                          width: double.infinity,
+                          child: AxioraPageHeader(
+                            title: 'Suivi de vos dossiers',
+                            icon: Icons.notifications_outlined,
+                            subtitle: inbox.isLoading
+                                ? 'Actualisation…'
+                                : inbox.error != null
+                                ? 'Actualisation nécessaire'
+                                : switch (inbox.unreadCount) {
+                                    0 => 'Tout est à jour',
+                                    1 => '1 notification non lue',
+                                    final count =>
+                                      '$count notifications non lues',
+                                  },
+                          ),
+                        ),
+                        if (LocalBackendConfig.enabled) ...[
+                          const SizedBox(height: AppSpacing.sm),
+                          SizedBox(
+                            width: double.infinity,
+                            child: AppButton(
+                              label: 'Rejoindre un constat',
+                              icon: Icons.key_outlined,
+                              variant: AppButtonVariant.secondary,
+                              onPressed: () =>
+                                  claimPartyBInvitation(context, ref),
+                            ),
+                          ),
+                        ],
+                        if (inbox.unreadCount > 0)
+                          TextButton(
+                            onPressed: notifier.markAllAsRead,
+                            child: const Text('Tout marquer comme lu'),
+                          ),
+                      ],
+                    ),
+                  ),
+                ),
+                if (inbox.isLoading)
+                  const SliverToBoxAdapter(
+                    child: AppLoader(label: 'Chargement des notifications'),
+                  )
+                else if (inbox.error != null)
+                  SliverToBoxAdapter(
+                    child: Padding(
+                      padding: const EdgeInsets.all(AppSpacing.gutter),
+                      child: EmptyState(
+                        isError: true,
+                        icon: Icons.error_outline,
+                        message: 'Notifications indisponibles',
+                        subtitle: inbox.error,
+                        actionLabel: 'Réessayer',
+                        onAction: notifier.loadNotifications,
+                      ),
+                    ),
+                  )
+                else if (inbox.notifications.isEmpty)
+                  const SliverToBoxAdapter(
+                    child: EmptyState(
+                      icon: Icons.notifications_none_outlined,
+                      message: 'Aucune notification',
+                      subtitle:
+                          'Vous verrez ici les mises à jour de vos constats.',
+                    ),
+                  )
+                else
+                  SliverPadding(
+                    padding: const EdgeInsets.fromLTRB(
+                      AppSpacing.gutter,
+                      0,
+                      AppSpacing.gutter,
+                      AppSpacing.lg,
+                    ),
+                    sliver: SliverList.separated(
+                      itemCount: inbox.notifications.length,
+                      separatorBuilder: (_, _) =>
+                          const SizedBox(height: AppSpacing.xs),
+                      itemBuilder: (context, index) {
+                        final notification = inbox.notifications[index];
+                        final card = _NotificationCard(
+                          notification: notification,
+                          onTap: () => _handleNotificationTap(
+                            context,
+                            ref,
+                            notification,
+                          ),
+                        );
+                        return index == 0 && !notification.read
+                            ? AxioraReveal(
+                                key: ValueKey(notification.id),
+                                child: card,
+                              )
+                            : card;
+                      },
+                    ),
+                  ),
+              ],
             ),
-        ],
-      ),
-      body: SafeArea(
-        child: notificationsState.isLoading
-            ? const Center(child: CircularProgressIndicator())
-            : notificationsState.error != null
-            ? Padding(
-                padding: const EdgeInsets.all(20),
-                child: Center(
-                  child: Column(
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    children: [
-                      Icon(
-                        Icons.error_outline,
-                        size: 64,
-                        color: theme.colorScheme.error,
-                      ),
-                      const SizedBox(height: 16),
-                      Text(
-                        notificationsState.error!,
-                        style: theme.textTheme.bodyLarge,
-                      ),
-                      const SizedBox(height: 24),
-                      AppButton(
-                        label: 'Retry',
-                        icon: Icons.refresh,
-                        onPressed: () {
-                          ref
-                              .read(notificationsProvider.notifier)
-                              .loadNotifications();
-                        },
-                      ),
-                    ],
-                  ),
-                ),
-              )
-            : notificationsState.notifications.isEmpty
-            ? Padding(
-                padding: const EdgeInsets.all(20),
-                child: Center(
-                  child: Column(
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    children: [
-                      Container(
-                        width: 120,
-                        height: 120,
-                        decoration: BoxDecoration(
-                          color: isDark
-                              ? theme.colorScheme.surface
-                              : const Color(0xFFF3F6FB),
-                          shape: BoxShape.circle,
-                        ),
-                        child: Icon(
-                          Icons.notifications_none_outlined,
-                          size: 64,
-                          color: theme.colorScheme.onSurface.withValues(
-                            alpha: 0.3,
-                          ),
-                        ),
-                      ),
-                      const SizedBox(height: 24),
-                      Text(
-                        'No notifications yet',
-                        style: theme.textTheme.titleLarge?.copyWith(
-                          color: theme.colorScheme.onSurface,
-                        ),
-                      ),
-                      const SizedBox(height: 8),
-                      Text(
-                        'You\'ll see updates about your constats here.',
-                        style: theme.textTheme.bodyMedium?.copyWith(
-                          color: theme.colorScheme.onSurface.withValues(
-                            alpha: 0.6,
-                          ),
-                        ),
-                        textAlign: TextAlign.center,
-                      ),
-                    ],
-                  ),
-                ),
-              )
-            : ListView.separated(
-                padding: const EdgeInsets.fromLTRB(20, 8, 20, 24),
-                itemCount: notificationsState.notifications.length,
-                separatorBuilder: (context, index) => const SizedBox(height: 8),
-                itemBuilder: (context, index) {
-                  final notification = notificationsState.notifications[index];
-                  return _NotificationCard(
-                    notification: notification,
-                    onTap: () =>
-                        _handleNotificationTap(context, ref, notification),
-                  );
-                },
-              ),
+          ),
+        ),
       ),
     );
   }
@@ -148,6 +192,14 @@ class NotificationsScreen extends ConsumerWidget {
       await ref
           .read(notificationsProvider.notifier)
           .markAsRead(notification.id);
+    }
+
+    if (LocalBackendConfig.enabled &&
+        context.mounted &&
+        (notification.type == 'insurance_change_approved' ||
+            notification.type == 'insurance_change_rejected')) {
+      context.push(RouteNames.insuranceChangeRequestPath);
+      return;
     }
 
     if (notification.constatId != null &&
@@ -172,113 +224,65 @@ class _NotificationCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final isDark = theme.brightness == Brightness.dark;
-    final isUnread = !notification.read;
-
-    final cardColor = isDark
-        ? isUnread
-              ? theme.colorScheme.primary.withValues(alpha: 0.1)
-              : theme.colorScheme.surface
-        : isUnread
-        ? const Color(0xFFF3F6FB)
-        : Colors.white;
-
-    final borderColor = isDark
-        ? isUnread
-              ? theme.colorScheme.primary.withValues(alpha: 0.3)
-              : theme.colorScheme.outline.withValues(alpha: 0.3)
-        : isUnread
-        ? theme.colorScheme.primary.withValues(alpha: 0.2)
-        : const Color(0xFFD7E0EA);
-
-    return Material(
-      color: cardColor,
-      borderRadius: BorderRadius.circular(20),
+    final unread = !notification.read;
+    final color = _getTypeColor(
+      notification.type,
+      theme.brightness == Brightness.dark,
+    );
+    final localizations = MaterialLocalizations.of(context);
+    final date = notification.createdAt.toLocal();
+    final linked =
+        notification.constatId?.isNotEmpty == true ||
+        (LocalBackendConfig.enabled &&
+            notification.type.startsWith('insurance_change_'));
+    return Card(
+      color: unread && theme.brightness == Brightness.light
+          ? AppColors.infoLight
+          : theme.colorScheme.surface,
+      clipBehavior: Clip.antiAlias,
       child: InkWell(
-        borderRadius: BorderRadius.circular(20),
         onTap: onTap,
-        child: Container(
-          padding: const EdgeInsets.all(16),
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(20),
-            border: Border.all(color: borderColor),
-          ),
+        child: Padding(
+          padding: const EdgeInsets.all(AppSpacing.md),
           child: Row(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Container(
-                width: 48,
-                height: 48,
-                decoration: BoxDecoration(
-                  color: _getTypeColor(
-                    notification.type,
-                    isDark,
-                  ).withValues(alpha: isDark ? 0.2 : 0.1),
-                  borderRadius: BorderRadius.circular(14),
-                ),
-                alignment: Alignment.center,
-                child: Icon(
-                  _getTypeIcon(notification.type),
-                  color: _getTypeColor(notification.type, isDark),
-                  size: 24,
-                ),
-              ),
-              const SizedBox(width: 14),
+              Icon(_getTypeIcon(notification.type), color: color, size: 24),
+              const SizedBox(width: AppSpacing.sm),
               Expanded(
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Row(
+                    Wrap(
+                      spacing: AppSpacing.xs,
+                      runSpacing: AppSpacing.xxs,
+                      crossAxisAlignment: WrapCrossAlignment.center,
                       children: [
-                        Expanded(
-                          child: Text(
-                            notification.title,
-                            style: theme.textTheme.titleMedium?.copyWith(
-                              fontWeight: isUnread
-                                  ? FontWeight.w600
-                                  : FontWeight.w500,
-                              color: theme.colorScheme.onSurface,
-                            ),
-                          ),
+                        Text(
+                          '${localizations.formatCompactDate(date)} · '
+                          '${localizations.formatTimeOfDay(TimeOfDay.fromDateTime(date))}',
+                          style: theme.textTheme.bodySmall,
                         ),
-                        if (isUnread)
-                          Container(
-                            width: 8,
-                            height: 8,
-                            decoration: BoxDecoration(
-                              color: theme.colorScheme.primary,
-                              shape: BoxShape.circle,
-                            ),
+                        if (unread)
+                          const AppBadge(
+                            label: 'Non lue',
+                            icon: Icons.circle,
+                            backgroundColor: AppColors.surface,
+                            foregroundColor: AppColors.trustBlue,
                           ),
                       ],
                     ),
-                    const SizedBox(height: 6),
+                    const SizedBox(height: AppSpacing.xs),
                     Text(
-                      notification.body,
-                      style: theme.textTheme.bodyMedium?.copyWith(
-                        color: theme.colorScheme.onSurface.withValues(
-                          alpha: 0.7,
-                        ),
-                      ),
+                      notification.title,
+                      style: theme.textTheme.titleMedium,
                     ),
-                    const SizedBox(height: 8),
-                    Text(
-                      _formatDateTime(notification.createdAt),
-                      style: theme.textTheme.bodySmall?.copyWith(
-                        color: theme.colorScheme.onSurface.withValues(
-                          alpha: 0.5,
-                        ),
-                      ),
-                    ),
+                    const SizedBox(height: AppSpacing.xxs),
+                    Text(notification.body, style: theme.textTheme.bodyMedium),
                   ],
                 ),
               ),
-              const SizedBox(width: 8),
-              Icon(
-                Icons.arrow_forward_ios_rounded,
-                size: 14,
-                color: theme.colorScheme.onSurface.withValues(alpha: 0.4),
-              ),
+              if (linked) const Icon(Icons.chevron_right_rounded),
             ],
           ),
         ),
@@ -302,6 +306,10 @@ class _NotificationCard extends StatelessWidget {
         return Icons.check_circle_outline;
       case 'admin_approval':
         return Icons.verified_outlined;
+      case 'insurance_change_approved':
+        return Icons.verified_outlined;
+      case 'insurance_change_rejected':
+        return Icons.cancel_outlined;
       default:
         return Icons.info_outline;
     }
@@ -323,25 +331,12 @@ class _NotificationCard extends StatelessWidget {
         return isDark ? const Color(0xFF81C784) : AppColors.success;
       case 'admin_approval':
         return isDark ? const Color(0xFF38BDF8) : AppColors.primary;
+      case 'insurance_change_approved':
+        return isDark ? const Color(0xFF81C784) : AppColors.success;
+      case 'insurance_change_rejected':
+        return isDark ? const Color(0xFFEF9A9A) : AppColors.error;
       default:
         return isDark ? const Color(0xFFB0BEC5) : AppColors.textSecondary;
-    }
-  }
-
-  String _formatDateTime(DateTime dateTime) {
-    final now = DateTime.now();
-    final difference = now.difference(dateTime);
-
-    if (difference.inMinutes < 1) {
-      return 'Just now';
-    } else if (difference.inMinutes < 60) {
-      return '${difference.inMinutes} min ago';
-    } else if (difference.inHours < 24) {
-      return '${difference.inHours} hour${difference.inHours == 1 ? '' : 's'} ago';
-    } else if (difference.inDays < 7) {
-      return '${difference.inDays} day${difference.inDays == 1 ? '' : 's'} ago';
-    } else {
-      return DateFormat('MMM d, yyyy').format(dateTime);
     }
   }
 }

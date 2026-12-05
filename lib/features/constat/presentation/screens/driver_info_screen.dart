@@ -1,50 +1,81 @@
+import '../../../../core/widgets/document_vision_consent.dart';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+
+import '../../../../app/theme/app_tokens.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:image_picker/image_picker.dart';
+import '../../../../core/widgets/axiora_image_picker.dart';
 
 import '../../../../app/router/route_names.dart';
 import '../../../../app/theme/app_colors.dart';
-import '../../../../core/models/ocr_result.dart';
+import '../../../../core/models/driver_profile.dart';
 import '../../../../core/providers/app_session_provider.dart';
+import '../../../../core/services/document_ai_service.dart';
 import '../../../../core/providers/ocr_provider.dart';
-import '../../../../core/services/ocr_text_cleaner.dart';
+import '../../../../core/services/local_backend.dart';
+import '../../../profile/presentation/profile_editor_binding.dart';
 import '../../../../core/utils/validators.dart';
+import '../../../../core/utils/constat_field_validation.dart';
+import '../../../../core/utils/ocr_date_parser.dart';
 import '../../../../core/widgets/app_button.dart';
 import '../../../../core/widgets/app_page_scaffold.dart';
+import '../../../../core/widgets/app_loader.dart';
+import '../../../../core/widgets/axiora_page_header.dart';
 import '../../../../core/widgets/app_text_input.dart';
 import '../../../../core/widgets/section_card.dart';
 
 // screen mte3 driver information
 // user y3abi driver info w ينجم yscan permis b OCR
 class DriverInfoScreen extends ConsumerStatefulWidget {
-  const DriverInfoScreen({super.key});
+  const DriverInfoScreen({super.key, this.editProfile = false});
+  final bool editProfile;
 
   @override
   ConsumerState<DriverInfoScreen> createState() => _DriverInfoScreenState();
 }
 
-class _DriverInfoScreenState extends ConsumerState<DriverInfoScreen> {
+class _DriverInfoScreenState extends ConsumerState<DriverInfoScreen>
+    with ProfileEditorBinding<DriverInfoScreen> {
+  bool get _editing =>
+      widget.editProfile &&
+      LocalBackendConfig.enabled &&
+      LocalBackendConfig.isE2E;
   // key mte3 form bech nvalidiw inputs
   final _formKey = GlobalKey<FormState>();
 
   // image picker bech na5dhou permis men camera wala gallery
-  final ImagePicker _imagePicker = ImagePicker();
+  final _imagePicker = AxioraImagePicker();
 
   // controllers mte3 driver fields
   late final TextEditingController _fullNameController;
   late final TextEditingController _licenseNumberController;
   late final TextEditingController _nationalIdController;
-  late final TextEditingController _phoneNumberController;
+  final _licenseIssueDateController = TextEditingController();
 
   // true waqt OCR permis yekhdem
   bool _isScanningPermis = false;
+  bool? _latestPermisScanSucceeded;
+  String _initialDriverName = '';
 
   @override
   void initState() {
     super.initState();
+    if (_editing) {
+      _fullNameController = TextEditingController();
+      _licenseNumberController = TextEditingController();
+      _nationalIdController = TextEditingController();
+      loadEditableProfile('driver', (data) {
+        final profile = DriverProfile.fromJson(data);
+        _fullNameController.text = profile.fullName;
+        _licenseNumberController.text = profile.licenseNumber ?? '';
+        _nationalIdController.text = profile.nationalId ?? '';
+      });
+      return;
+    }
 
     // njibou session data
     final session = ref.read(appSessionProvider);
@@ -53,35 +84,61 @@ class _DriverInfoScreenState extends ConsumerState<DriverInfoScreen> {
     final profile = session.mainDriverProfile;
 
     // snapshot saved fi active constat ken mawjoud
-    final snapshot = session.activeConstat?.driverSnapshot;
+    final rawSnapshot = session.activeConstat?.driverSnapshot;
+    final snapshot = rawSnapshot == null
+        ? null
+        : DriverProfile.fromJson(rawSnapshot);
+    final official = session.activeConstat?.officialForm.partyA;
+    final issueDate =
+        official?.licenseIssueDate ??
+        snapshot?.licenseIssueDate ??
+        OcrDateParser.tryParse(switch (rawSnapshot?['licenseIssueDate']) {
+          final String value => value,
+          _ => null,
+        }) ??
+        profile?.licenseIssueDate;
+    if (issueDate != null) {
+      _licenseIssueDateController.text = issueDate
+          .toIso8601String()
+          .split('T')
+          .first;
+    }
 
-    // n3abbiw full name men snapshot, profile wala current user
-    _fullNameController = TextEditingController(
-      text:
-          snapshot?['fullName'] as String? ??
-          profile?.fullName ??
-          session.currentUser.fullName ??
-          '',
+    final personalName = composeDriverDisplayName(
+      firstName: snapshot?.firstName ?? profile?.firstName,
+      lastName: snapshot?.lastName ?? profile?.lastName,
+      fullName: snapshot?.fullName.isNotEmpty == true
+          ? snapshot!.fullName
+          : profile?.fullName,
+      birthPlace: snapshot?.birthPlace ?? profile?.birthPlace,
     );
+    final reviewedName = snapshot?.driverDocumentScanId != null
+        ? snapshot?.fullName
+        : profile?.driverDocumentScanId != null
+        ? profile?.fullName
+        : null;
+
+    // Keep the dedicated location out of the displayed driver identity.
+    _fullNameController = TextEditingController(
+      text: reviewedName != null && official?.driverFullName == reviewedName
+          ? reviewedName
+          : official?.displayDriverName.isNotEmpty == true
+          ? official!.displayDriverName
+          : reviewedName ?? personalName ?? session.currentUser.fullName ?? '',
+    );
+
+    _initialDriverName = _fullNameController.text;
 
     // n3abbiw license number
     _licenseNumberController = TextEditingController(
-      text:
-          snapshot?['licenseNumber'] as String? ?? profile?.licenseNumber ?? '',
+      text: official?.licenseNumber.isNotEmpty == true
+          ? official!.licenseNumber
+          : snapshot?.licenseNumber ?? profile?.licenseNumber ?? '',
     );
 
     // n3abbiw national id
     _nationalIdController = TextEditingController(
-      text: snapshot?['nationalId'] as String? ?? profile?.nationalId ?? '',
-    );
-
-    // n3abbiw phone number
-    _phoneNumberController = TextEditingController(
-      text:
-          snapshot?['phoneNumber'] as String? ??
-          profile?.phoneNumber ??
-          session.currentUser.phoneNumber ??
-          '',
+      text: snapshot?.nationalId ?? profile?.nationalId ?? '',
     );
   }
 
@@ -91,24 +148,36 @@ class _DriverInfoScreenState extends ConsumerState<DriverInfoScreen> {
     _fullNameController.dispose();
     _licenseNumberController.dispose();
     _nationalIdController.dispose();
-    _phoneNumberController.dispose();
+    _licenseIssueDateController.dispose();
     super.dispose();
   }
 
   // tsajel driver draft w temchi lel vehicle step
-  void _continueToVehicle() {
+  Future<void> _continueToVehicle() async {
     // nvalidiw form 9bal ma nkamlou
     if (!_formKey.currentState!.validate()) return;
+    if (_editing) {
+      await saveEditableProfile({
+        'fullName': _fullNameController.text.trim(),
+        'licenseNumber': _licenseNumberController.text.trim(),
+        'nationalId': _nationalIdController.text.trim(),
+      });
+      return;
+    }
 
     // nsajlou driver info fi active constat/session
-    ref
+    final fullName = _fullNameController.text.trim();
+    await ref
         .read(appSessionProvider.notifier)
         .saveConstatDriverDraft(
-          fullName: _fullNameController.text.trim(),
+          fullName: fullName,
           licenseNumber: _licenseNumberController.text.trim(),
           nationalId: _nationalIdController.text.trim(),
-          phoneNumber: _phoneNumberController.text.trim(),
+          updateOfficialName: fullName != _initialDriverName.trim(),
+          issueDate: _licenseIssueDateController.text.trim(),
         );
+
+    if (!mounted) return;
 
     // nemchiw lel vehicle info screen
     context.push(RouteNames.vehicleInfoPath);
@@ -122,6 +191,7 @@ class _DriverInfoScreenState extends ConsumerState<DriverInfoScreen> {
     // nwarriw source sheet
     final source = await showModalBottomSheet<ImageSource>(
       context: context,
+      sheetAnimationStyle: AppMotion.overlay(context),
       builder: (context) => const _PermisSourceSheet(),
     );
 
@@ -137,9 +207,6 @@ class _DriverInfoScreenState extends ConsumerState<DriverInfoScreen> {
     // ken deja fama scan yekhdem, nوقفou
     if (_isScanningPermis) return;
 
-    // njibou OCR service men provider
-    final ocrService = ref.read(ocrServiceProvider);
-
     // nbadlou state l scanning
     setState(() {
       _isScanningPermis = true;
@@ -147,10 +214,7 @@ class _DriverInfoScreenState extends ConsumerState<DriverInfoScreen> {
 
     try {
       // na5dhou image men camera wala gallery
-      final pickedFile = await _imagePicker.pickImage(
-        source: source,
-        imageQuality: 90,
-      );
+      final pickedFile = await _imagePicker.pickImage(context, source: source);
       if (!mounted) return;
 
       // ken user cancel image picker
@@ -161,45 +225,54 @@ class _DriverInfoScreenState extends ConsumerState<DriverInfoScreen> {
         return;
       }
 
-      // ML Kit ya9ra text men image
-      final rawOcrResult = await ocrService.recognizeFromFile(
-        File(pickedFile.path),
+      final accepted = await confirmConfiguredDocumentVision(
+        context,
+        image: File(pickedFile.path),
       );
-
-      // clean OCR text before parsing (fixes common character errors)
-      final ocrResult = OcrTextCleaner.clean(rawOcrResult);
-
-      // nparsew cleaned OCR text l DriverLicenseData
-      final driverData = ocrService.parseDriverLicense(ocrResult);
       if (!mounted) return;
+      if (!accepted) {
+        setState(() => _isScanningPermis = false);
+        return;
+      }
 
-      // ncheckiw ken OCR l9a driver identity
-      final hasDriverIdentity =
-          _hasText(driverData.displayName) ||
-          _hasText(driverData.licenseNumber) ||
-          _hasText(driverData.nationalId);
+      final notifier = ref.read(appSessionProvider.notifier);
+      notifier.startPermisScan(source: source.name);
+      notifier.markActiveScanProcessing();
 
-      // n3abbiw fields b data extracted
-      _applyDriverLicenseData(driverData);
+      final driverData = await ref
+          .read(ocrServiceProvider)
+          .readDriverLicense(File(pickedFile.path));
+      if (!mounted) return;
+      notifier.completePermisScan(driverData);
+      setState(() => _latestPermisScanSucceeded = true);
 
-      // message حسب OCR result
-      final message = hasDriverIdentity
-          ? 'Permis scanned successfully'
-          : 'OCR completed, but no driver information was detected';
-
-      // nwarriw feedback lel user
+      final confirmed = await context.push<bool>(
+        RouteNames.permisResultPath,
+        extra: <String, String>{
+          if (_fullNameController.text != _initialDriverName)
+            'fullName': _fullNameController.text,
+          'licenseNumber': _licenseNumberController.text,
+          'nationalId': _nationalIdController.text,
+          'issueDate': _licenseIssueDateController.text,
+        },
+      );
+      if (!mounted || confirmed != true) return;
+      final profile = ref.read(appSessionProvider).mainDriverProfile;
+      if (profile == null) return;
+      _fullNameController.text = profile.fullName;
+      _initialDriverName = profile.fullName;
+      _licenseNumberController.text = profile.licenseNumber ?? '';
+      _nationalIdController.text = profile.nationalId ?? '';
+      _licenseIssueDateController.text =
+          profile.licenseIssueDate?.toIso8601String().split('T').first ?? '';
+    } catch (error) {
+      if (!mounted) return;
+      final message = localDocumentScanErrorMessage(error, 'driving_license');
+      ref.read(appSessionProvider.notifier).rejectActiveDocumentScan(message);
+      setState(() => _latestPermisScanSucceeded = false);
       ScaffoldMessenger.of(
         context,
       ).showSnackBar(SnackBar(content: Text(message)));
-    } catch (_) {
-      if (!mounted) return;
-
-      // error message ken OCR tfشل
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('Could not scan permis. Please try again.'),
-        ),
-      );
     } finally {
       // nرجعou scanning false
       if (mounted) {
@@ -210,190 +283,177 @@ class _DriverInfoScreenState extends ConsumerState<DriverInfoScreen> {
     }
   }
 
-  // t3abbi controllers b data extracted mel permis
-  void _applyDriverLicenseData(DriverLicenseData data) {
-    _fillController(_fullNameController, data.displayName);
-    _fillController(_licenseNumberController, data.licenseNumber);
-    _fillController(_nationalIdController, data.nationalId);
-  }
-
-  // t3abbi controller ken value mahech fergha
-  bool _fillController(TextEditingController controller, String? value) {
-    final trimmedValue = value?.trim();
-    if (trimmedValue == null || trimmedValue.isEmpty) return false;
-
-    controller.value = TextEditingValue(
-      text: trimmedValue,
-      selection: TextSelection.collapsed(offset: trimmedValue.length),
-    );
-    return true;
-  }
-
-  // true ken string mahech null w mahech fergha
-  bool _hasText(String? value) {
-    return value != null && value.trim().isNotEmpty;
-  }
-
   @override
   Widget build(BuildContext context) {
+    final scanStatus = _isScanningPermis
+        ? 'Scan en cours'
+        : switch (_latestPermisScanSucceeded) {
+            true => 'Nouvelle lecture disponible',
+            false => 'Dernier scan non abouti',
+            null => 'Aucune nouvelle lecture',
+          };
     return AppPageScaffold(
       title: 'Conducteur',
       subtitle: 'Informations conducteur',
-      currentStep: 3,
-      totalSteps: 8,
-      body: Form(
-        key: _formKey,
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            // hero card mte3 driver step
-            Container(
-              padding: const EdgeInsets.all(24),
-              decoration: BoxDecoration(
-                gradient: const LinearGradient(
-                  colors: [Color(0xFFFFF5EA), Color(0xFFFFFCF7)],
-                  begin: Alignment.topLeft,
-                  end: Alignment.bottomRight,
-                ),
-                borderRadius: BorderRadius.circular(28),
-                border: Border.all(color: Theme.of(context).dividerColor),
-              ),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  // driver icon
-                  const Icon(Icons.person_outline_rounded, size: 40),
-                  const SizedBox(height: 20),
-
-                  // title
-                  Text(
-                    'Conducteur',
-                    style: Theme.of(context).textTheme.headlineSmall,
-                  ),
-                  const SizedBox(height: 10),
-
-                  Text(
-                    'Renseignez les informations du conducteur impliqué : identité, permis et coordonnées.',
-                    style: Theme.of(context).textTheme.bodyMedium,
-                  ),
-                ],
-              ),
-            ),
-            const SizedBox(height: 16),
-
-            // checklist mte3 step
-            const SectionCard(
-              title: 'Préparez ces éléments',
-              subtitle: 'Essentiels pour avancer dans la déclaration',
-              child: Column(
-                children: [
-                  _ChecklistRow(
-                    'Identité et coordonnées du conducteur de chaque partie.',
-                  ),
-                  _ChecklistRow(
-                    'Numéro de permis ou informations de l\'assureur si disponibles.',
-                  ),
-                  _ChecklistRow(
-                    'Prêt pour renseigner les informations du véhicule ensuite.',
-                  ),
-                ],
-              ),
-            ),
-            const SizedBox(height: 16),
-
-            // section mte3 driver details
-            SectionCard(
-              title: 'Informations conducteur',
-              subtitle: 'Pré-rempli depuis votre profil sauvegardé',
+      currentStep: _editing ? null : 3,
+      totalSteps: _editing ? null : 9,
+      body: _editing && profileLoading
+          ? const AppLoader()
+          : Form(
+              key: _formKey,
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  _DocumentScanCard(
-                    title: 'Permis de conduire',
+                  if (_editing) profileStatus(),
+                  const AxioraPageHeader(
+                    title: 'Conducteur',
+                    icon: Icons.person_outline_rounded,
                     subtitle:
-                        'Scanner ou renseigner les informations du conducteur.',
-                    isScanned:
-                        _licenseNumberController.text.trim().isNotEmpty ||
-                        _fullNameController.text.trim().isNotEmpty,
-                    isScanning: _isScanningPermis,
-                    onPressed: _isScanningPermis
-                        ? null
-                        : _choosePermisImageSource,
+                        'Renseignez l’identité, le permis et les coordonnées du conducteur.',
                   ),
+                  const SizedBox(height: AppSpacing.md),
 
-                  if (_isScanningPermis) ...[
-                    const SizedBox(height: 12),
-                    const LinearProgressIndicator(),
-                    const SizedBox(height: 8),
-                    Text(
-                      'Traitement de l\'image en cours...',
-                      style: Theme.of(context).textTheme.bodySmall,
-                      textAlign: TextAlign.center,
-                    ),
-                  ],
-                  const SizedBox(height: 16),
-
-                  AppTextInput(
-                    label: 'Nom complet',
-                    controller: _fullNameController,
-                    validator: (value) =>
-                        Validators.requiredField(value, label: 'Nom complet'),
-                  ),
-                  const SizedBox(height: 16),
-
-                  AppTextInput(
-                    label: 'Numéro de permis',
-                    controller: _licenseNumberController,
-                    validator: (value) => Validators.requiredField(
-                      value,
-                      label: 'Numéro de permis',
+                  // checklist mte3 step
+                  const SectionCard(
+                    title: 'Préparez ces éléments',
+                    subtitle: 'Essentiels pour avancer dans la déclaration',
+                    child: Column(
+                      children: [
+                        _ChecklistRow(
+                          'Identité et coordonnées du conducteur de chaque partie.',
+                        ),
+                        _ChecklistRow(
+                          'Numéro de permis ou informations de l\'assureur si disponibles.',
+                        ),
+                        _ChecklistRow(
+                          'Prêt pour renseigner les informations du véhicule ensuite.',
+                        ),
+                      ],
                     ),
                   ),
                   const SizedBox(height: 16),
 
-                  AppTextInput(
-                    label: 'CIN / Carte nationale',
-                    controller: _nationalIdController,
-                    keyboardType: TextInputType.text,
+                  // section mte3 driver details
+                  SectionCard(
+                    title: 'Informations conducteur',
+                    subtitle: _latestPermisScanSucceeded == false
+                        ? 'Les valeurs déjà présentes sont conservées.'
+                        : 'Les valeurs du profil ou du constat restent affichées jusqu’à la confirmation.',
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        _DocumentScanCard(
+                          title: 'Permis de conduire',
+                          subtitle:
+                              'Lire le permis sur cet appareil, puis vérifier les champs.',
+                          status: scanStatus,
+                          isScanned: _latestPermisScanSucceeded == true,
+                          isScanning: _isScanningPermis,
+                          onPressed: _isScanningPermis
+                              ? null
+                              : _choosePermisImageSource,
+                        ),
+
+                        if (_isScanningPermis) ...[
+                          const SizedBox(height: 12),
+                          const LinearProgressIndicator(),
+                          const SizedBox(height: 8),
+                          Text(
+                            'Traitement de l\'image en cours...',
+                            style: Theme.of(context).textTheme.bodySmall,
+                            textAlign: TextAlign.center,
+                          ),
+                        ],
+                        const SizedBox(height: 16),
+
+                        AppTextInput(
+                          label: 'Nom complet',
+                          controller: _fullNameController,
+                          validator: (value) {
+                            final required = Validators.requiredField(
+                              value,
+                              label: 'Nom complet',
+                            );
+                            if (required != null || _editing) return required;
+                            return value!.trim().split(RegExp(r'\s+')).length <
+                                    2
+                                ? 'Saisissez le prénom et le nom du conducteur.'
+                                : null;
+                          },
+                        ),
+                        const SizedBox(height: 16),
+
+                        AppTextInput(
+                          label: 'Numéro de permis',
+                          controller: _licenseNumberController,
+                          validator: validateDriverLicenseNumber,
+                          autovalidateMode: AutovalidateMode.onUserInteraction,
+                        ),
+                        const SizedBox(height: 16),
+
+                        AppTextInput(
+                          label: 'CIN / Carte nationale',
+                          controller: _nationalIdController,
+                          keyboardType: TextInputType.number,
+                          inputFormatters: [
+                            FilteringTextInputFormatter.digitsOnly,
+                            LengthLimitingTextInputFormatter(8),
+                          ],
+                          validator: validateTunisianCin,
+                          autovalidateMode: AutovalidateMode.always,
+                        ),
+                        if (!_editing) ...[
+                          const SizedBox(height: 16),
+                          AppTextInput(
+                            label: 'Date de délivrance du permis',
+                            controller: _licenseIssueDateController,
+                            hint: 'JJ/MM/AAAA',
+                            keyboardType: TextInputType.datetime,
+                            validator: (value) =>
+                                OcrDateParser.tryParse(value) == null
+                                ? 'Saisissez une date valide (JJ/MM/AAAA).'
+                                : null,
+                          ),
+                        ],
+                      ],
+                    ),
                   ),
                   const SizedBox(height: 16),
 
-                  AppTextInput(
-                    label: 'Téléphone',
-                    controller: _phoneNumberController,
-                    keyboardType: TextInputType.phone,
-                    validator: (value) =>
-                        Validators.requiredField(value, label: 'Téléphone'),
+                  SectionCard(
+                    title: 'Actions',
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        AppButton(
+                          label: _editing
+                              ? (profileSaving
+                                    ? 'Enregistrement...'
+                                    : 'Enregistrer et confirmer le profil')
+                              : 'Continuer vers le véhicule',
+                          icon: Icons.arrow_forward_rounded,
+                          onPressed:
+                              _editing &&
+                                  (profileSaving || profileDocument == null)
+                              ? null
+                              : _continueToVehicle,
+                        ),
+                        const SizedBox(height: 12),
+
+                        AppButton(
+                          label: _editing
+                              ? 'Retour au profil'
+                              : 'Retour aux informations accident',
+                          icon: Icons.arrow_back_rounded,
+                          variant: AppButtonVariant.secondary,
+                          onPressed: () => context.pop(),
+                        ),
+                      ],
+                    ),
                   ),
                 ],
               ),
             ),
-            const SizedBox(height: 16),
-
-            SectionCard(
-              title: 'Actions',
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  AppButton(
-                    label: 'Continuer vers le véhicule',
-                    icon: Icons.arrow_forward_rounded,
-                    onPressed: _continueToVehicle,
-                  ),
-                  const SizedBox(height: 12),
-
-                  AppButton(
-                    label: 'Retour aux informations accident',
-                    icon: Icons.arrow_back_rounded,
-                    variant: AppButtonVariant.secondary,
-                    onPressed: () => context.push(RouteNames.accidentInfoPath),
-                  ),
-                ],
-              ),
-            ),
-          ],
-        ),
-      ),
     );
   }
 }
@@ -402,6 +462,7 @@ class _DocumentScanCard extends StatelessWidget {
   const _DocumentScanCard({
     required this.title,
     required this.subtitle,
+    required this.status,
     required this.isScanned,
     required this.isScanning,
     required this.onPressed,
@@ -409,6 +470,7 @@ class _DocumentScanCard extends StatelessWidget {
 
   final String title;
   final String subtitle;
+  final String status;
   final bool isScanned;
   final bool isScanning;
   final VoidCallback? onPressed;
@@ -468,7 +530,7 @@ class _DocumentScanCard extends StatelessWidget {
                     ),
                     const SizedBox(height: 10),
                     _ScanStatusChip(
-                      label: isScanned ? 'Scanne' : 'Non scanne',
+                      label: status,
                       color: statusColor,
                       background: statusBackground,
                     ),

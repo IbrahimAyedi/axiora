@@ -4,13 +4,7 @@ import 'package:go_router/go_router.dart';
 import 'package:intl/intl.dart';
 
 import '../../../../app/router/route_names.dart';
-
-const _pageBackground = Color(0xFFF4F7FB);
-const _cardBorder = Color(0xFFD8E2EE);
-const _navy = Color(0xFF123A63);
-const _blue = Color(0xFF1E6BD6);
-const _green = Color(0xFF1F8A5B);
-const _amber = Color(0xFFB7791F);
+import '../../../../app/theme/app_colors.dart';
 
 class AdminDashboardScreen extends StatefulWidget {
   const AdminDashboardScreen({super.key});
@@ -22,6 +16,7 @@ class AdminDashboardScreen extends StatefulWidget {
 class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
   List<Map<String, dynamic>> _constats = [];
   int _userCount = 0;
+  int _pendingInsuranceRequests = 0;
   bool _loading = true;
   String? _error;
 
@@ -46,10 +41,15 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
             .orderBy('approvalRespondedAt', descending: true)
             .get(),
         FirebaseFirestore.instance.collection('users').get(),
+        FirebaseFirestore.instance
+            .collection('insurance_change_requests')
+            .where('status', isEqualTo: 'pending')
+            .get(),
       ]);
 
       final constatSnapshot = results[0];
       final usersSnapshot = results[1];
+      final insuranceRequestsSnapshot = results[2];
       final constats = constatSnapshot.docs
           .map((doc) => <String, dynamic>{...doc.data(), 'id': doc.id})
           .toList();
@@ -58,6 +58,7 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
         setState(() {
           _constats = constats;
           _userCount = usersSnapshot.docs.length;
+          _pendingInsuranceRequests = insuranceRequestsSnapshot.docs.length;
           _loading = false;
         });
       }
@@ -82,12 +83,8 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
     final todayCount = _constats.where(_isAcceptedToday).length;
 
     return Scaffold(
-      backgroundColor: _pageBackground,
+      backgroundColor: AppColors.background,
       appBar: AppBar(
-        backgroundColor: _pageBackground,
-        elevation: 0,
-        surfaceTintColor: Colors.transparent,
-        foregroundColor: _navy,
         title: const Text(
           'Tableau de bord admin',
           style: TextStyle(fontWeight: FontWeight.w800),
@@ -119,6 +116,12 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
                       pendingCount: pendingCount,
                       approvedCount: approvedCount,
                       todayCount: todayCount,
+                    ),
+                    const SizedBox(height: 18),
+                    _InsuranceRequestsCard(
+                      pendingCount: _pendingInsuranceRequests,
+                      onTap: () =>
+                          context.push(RouteNames.adminInsuranceRequestsPath),
                     ),
                     const SizedBox(height: 26),
                     Row(
@@ -169,6 +172,88 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
   }
 }
 
+class _InsuranceRequestsCard extends StatelessWidget {
+  const _InsuranceRequestsCard({
+    required this.pendingCount,
+    required this.onTap,
+  });
+
+  final int pendingCount;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final hasPending = pendingCount > 0;
+    final accentColor = hasPending ? AppColors.warning : AppColors.success;
+    final bgColor = hasPending
+        ? AppColors.warningLight
+        : AppColors.successLight;
+
+    return Material(
+      color: Colors.white,
+      borderRadius: BorderRadius.circular(22),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(22),
+        onTap: onTap,
+        child: Container(
+          padding: const EdgeInsets.all(16),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(22),
+            border: Border.all(color: AppColors.border),
+          ),
+          child: Row(
+            children: [
+              Container(
+                width: 46,
+                height: 46,
+                decoration: BoxDecoration(
+                  color: bgColor,
+                  borderRadius: BorderRadius.circular(16),
+                ),
+                child: Icon(
+                  Icons.swap_horiz_outlined,
+                  color: accentColor,
+                  size: 24,
+                ),
+              ),
+              const SizedBox(width: 14),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      'Demandes de modification assurance',
+                      style: theme.textTheme.titleSmall?.copyWith(
+                        color: AppColors.midnightNavy,
+                        fontWeight: FontWeight.w800,
+                      ),
+                    ),
+                    const SizedBox(height: 4),
+                    Text(
+                      hasPending
+                          ? '$pendingCount demande(s) en attente'
+                          : 'Aucune demande en attente',
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: accentColor,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              Icon(
+                Icons.chevron_right_rounded,
+                color: AppColors.midnightNavy.withValues(alpha: 0.4),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 class _DashboardHeader extends StatelessWidget {
   const _DashboardHeader({
     required this.totalConstats,
@@ -187,10 +272,10 @@ class _DashboardHeader extends StatelessWidget {
       decoration: BoxDecoration(
         color: Colors.white,
         borderRadius: BorderRadius.circular(26),
-        border: Border.all(color: _cardBorder),
+        border: Border.all(color: AppColors.border),
         boxShadow: [
           BoxShadow(
-            color: _navy.withValues(alpha: 0.06),
+            color: AppColors.midnightNavy.withValues(alpha: 0.06),
             blurRadius: 24,
             offset: const Offset(0, 14),
           ),
@@ -205,10 +290,13 @@ class _DashboardHeader extends StatelessWidget {
                 width: 44,
                 height: 44,
                 decoration: BoxDecoration(
-                  color: const Color(0xFFE9F1FF),
+                  color: AppColors.infoLight,
                   borderRadius: BorderRadius.circular(16),
                 ),
-                child: const Icon(Icons.admin_panel_settings, color: _blue),
+                child: const Icon(
+                  Icons.admin_panel_settings,
+                  color: AppColors.trustBlue,
+                ),
               ),
               const SizedBox(width: 12),
               Expanded(
@@ -218,7 +306,7 @@ class _DashboardHeader extends StatelessWidget {
                     Text(
                       'Tableau de bord admin',
                       style: theme.textTheme.titleLarge?.copyWith(
-                        color: _navy,
+                        color: AppColors.midnightNavy,
                         fontWeight: FontWeight.w900,
                       ),
                     ),
@@ -226,7 +314,7 @@ class _DashboardHeader extends StatelessWidget {
                     Text(
                       'Constats acceptés à vérifier',
                       style: theme.textTheme.bodyMedium?.copyWith(
-                        color: const Color(0xFF52677C),
+                        color: AppColors.textMuted,
                         fontWeight: FontWeight.w600,
                       ),
                     ),
@@ -267,19 +355,19 @@ class _HeaderChip extends StatelessWidget {
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
       decoration: BoxDecoration(
-        color: _pageBackground,
+        color: AppColors.background,
         borderRadius: BorderRadius.circular(999),
-        border: Border.all(color: _cardBorder),
+        border: Border.all(color: AppColors.border),
       ),
       child: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
-          Icon(icon, size: 15, color: _blue),
+          Icon(icon, size: 15, color: AppColors.trustBlue),
           const SizedBox(width: 6),
           Text(
             label,
             style: Theme.of(context).textTheme.labelMedium?.copyWith(
-              color: _navy,
+              color: AppColors.midnightNavy,
               fontWeight: FontWeight.w700,
             ),
           ),
@@ -310,22 +398,22 @@ class _StatsGrid extends StatelessWidget {
             icon: Icons.pending_actions_outlined,
             label: 'En attente de validation',
             value: pendingCount.toString(),
-            accent: _amber,
-            tint: const Color(0xFFFFF6E5),
+            accent: AppColors.warning,
+            tint: AppColors.warningLight,
           ),
           _StatCard(
             icon: Icons.verified_outlined,
             label: 'Approuvés',
             value: approvedCount.toString(),
-            accent: _green,
-            tint: const Color(0xFFEAF7F0),
+            accent: AppColors.success,
+            tint: AppColors.successLight,
           ),
           _StatCard(
             icon: Icons.today_outlined,
             label: "Aujourd'hui",
             value: todayCount.toString(),
-            accent: _blue,
-            tint: const Color(0xFFE9F1FF),
+            accent: AppColors.trustBlue,
+            tint: AppColors.infoLight,
           ),
         ];
 
@@ -378,7 +466,7 @@ class _StatCard extends StatelessWidget {
       decoration: BoxDecoration(
         color: Colors.white,
         borderRadius: BorderRadius.circular(24),
-        border: Border.all(color: _cardBorder),
+        border: Border.all(color: AppColors.border),
       ),
       child: Row(
         children: [
@@ -400,7 +488,7 @@ class _StatCard extends StatelessWidget {
                 Text(
                   value,
                   style: theme.textTheme.headlineSmall?.copyWith(
-                    color: _navy,
+                    color: AppColors.midnightNavy,
                     fontWeight: FontWeight.w900,
                   ),
                 ),
@@ -408,7 +496,7 @@ class _StatCard extends StatelessWidget {
                 Text(
                   label,
                   style: theme.textTheme.bodySmall?.copyWith(
-                    color: const Color(0xFF52677C),
+                    color: AppColors.textMuted,
                     fontWeight: FontWeight.w700,
                   ),
                 ),
@@ -455,10 +543,10 @@ class _ApprovedConstatCard extends StatelessWidget {
           padding: const EdgeInsets.all(18),
           decoration: BoxDecoration(
             borderRadius: BorderRadius.circular(26),
-            border: Border.all(color: _cardBorder),
+            border: Border.all(color: AppColors.border),
             boxShadow: [
               BoxShadow(
-                color: _navy.withValues(alpha: 0.04),
+                color: AppColors.midnightNavy.withValues(alpha: 0.04),
                 blurRadius: 18,
                 offset: const Offset(0, 10),
               ),
@@ -477,7 +565,7 @@ class _ApprovedConstatCard extends StatelessWidget {
                         Text(
                           referenceNumber,
                           style: theme.textTheme.titleMedium?.copyWith(
-                            color: _navy,
+                            color: AppColors.midnightNavy,
                             fontWeight: FontWeight.w900,
                           ),
                         ),
@@ -503,10 +591,12 @@ class _ApprovedConstatCard extends StatelessWidget {
                   const SizedBox(width: 10),
                   _StatusBadge(
                     label: isFinalApproved ? 'Approuvé' : 'À vérifier',
-                    color: isFinalApproved ? _green : _amber,
+                    color: isFinalApproved
+                        ? AppColors.success
+                        : AppColors.warning,
                     background: isFinalApproved
-                        ? const Color(0xFFEAF7F0)
-                        : const Color(0xFFFFF6E5),
+                        ? AppColors.successLight
+                        : AppColors.warningLight,
                   ),
                 ],
               ),
@@ -514,15 +604,23 @@ class _ApprovedConstatCard extends StatelessWidget {
               Container(
                 padding: const EdgeInsets.all(12),
                 decoration: BoxDecoration(
-                  color: _pageBackground,
+                  color: AppColors.background,
                   borderRadius: BorderRadius.circular(18),
-                  border: Border.all(color: _cardBorder),
+                  border: Border.all(color: AppColors.border),
                 ),
                 child: Column(
                   children: [
-                    _PartyLine(label: 'A', name: partyAName, color: _blue),
+                    _PartyLine(
+                      label: 'A',
+                      name: partyAName,
+                      color: AppColors.trustBlue,
+                    ),
                     const SizedBox(height: 8),
-                    _PartyLine(label: 'B', name: partyBName, color: _green),
+                    _PartyLine(
+                      label: 'B',
+                      name: partyBName,
+                      color: AppColors.success,
+                    ),
                   ],
                 ),
               ),
@@ -534,7 +632,7 @@ class _ApprovedConstatCard extends StatelessWidget {
                         ? Text(
                             'Coût estimé non disponible',
                             style: theme.textTheme.bodySmall?.copyWith(
-                              color: const Color(0xFF6B7D90),
+                              color: AppColors.textMuted,
                               fontWeight: FontWeight.w600,
                             ),
                           )
@@ -544,7 +642,7 @@ class _ApprovedConstatCard extends StatelessWidget {
                   FilledButton.icon(
                     onPressed: onTap,
                     style: FilledButton.styleFrom(
-                      backgroundColor: _navy,
+                      backgroundColor: AppColors.midnightNavy,
                       foregroundColor: Colors.white,
                       padding: const EdgeInsets.symmetric(
                         horizontal: 14,
@@ -643,7 +741,7 @@ class _PartyLine extends StatelessWidget {
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
             style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-              color: _navy,
+              color: AppColors.midnightNavy,
               fontWeight: FontWeight.w700,
             ),
           ),
@@ -665,7 +763,7 @@ class _MetaLine extends StatelessWidget {
       padding: const EdgeInsets.only(top: 4),
       child: Row(
         children: [
-          Icon(icon, size: 15, color: const Color(0xFF6B7D90)),
+          Icon(icon, size: 15, color: AppColors.textMuted),
           const SizedBox(width: 6),
           Expanded(
             child: Text(
@@ -673,7 +771,7 @@ class _MetaLine extends StatelessWidget {
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
               style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                color: const Color(0xFF52677C),
+                color: AppColors.textMuted,
                 fontWeight: FontWeight.w600,
               ),
             ),
@@ -725,14 +823,18 @@ class _CostPill extends StatelessWidget {
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
       decoration: BoxDecoration(
-        color: const Color(0xFFEAF7F0),
+        color: AppColors.successLight,
         borderRadius: BorderRadius.circular(16),
-        border: Border.all(color: _green.withValues(alpha: 0.2)),
+        border: Border.all(color: AppColors.success.withValues(alpha: 0.2)),
       ),
       child: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
-          const Icon(Icons.payments_outlined, size: 17, color: _green),
+          const Icon(
+            Icons.payments_outlined,
+            size: 17,
+            color: AppColors.success,
+          ),
           const SizedBox(width: 7),
           Flexible(
             child: Text(
@@ -740,7 +842,7 @@ class _CostPill extends StatelessWidget {
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
               style: Theme.of(context).textTheme.labelLarge?.copyWith(
-                color: _green,
+                color: AppColors.success,
                 fontWeight: FontWeight.w900,
               ),
             ),
@@ -766,7 +868,7 @@ class _SectionTitle extends StatelessWidget {
         Text(
           title,
           style: theme.textTheme.titleMedium?.copyWith(
-            color: _navy,
+            color: AppColors.midnightNavy,
             fontWeight: FontWeight.w900,
           ),
         ),
@@ -774,7 +876,7 @@ class _SectionTitle extends StatelessWidget {
         Text(
           subtitle,
           style: theme.textTheme.bodySmall?.copyWith(
-            color: const Color(0xFF6B7D90),
+            color: AppColors.textMuted,
             fontWeight: FontWeight.w600,
           ),
         ),
@@ -795,12 +897,12 @@ class _CountPill extends StatelessWidget {
       decoration: BoxDecoration(
         color: Colors.white,
         borderRadius: BorderRadius.circular(999),
-        border: Border.all(color: _cardBorder),
+        border: Border.all(color: AppColors.border),
       ),
       child: Text(
         label,
         style: Theme.of(context).textTheme.labelMedium?.copyWith(
-          color: _navy,
+          color: AppColors.midnightNavy,
           fontWeight: FontWeight.w800,
         ),
       ),
@@ -820,7 +922,7 @@ class _EmptyView extends StatelessWidget {
       decoration: BoxDecoration(
         color: Colors.white,
         borderRadius: BorderRadius.circular(26),
-        border: Border.all(color: _cardBorder),
+        border: Border.all(color: AppColors.border),
       ),
       child: Column(
         children: [
@@ -828,16 +930,19 @@ class _EmptyView extends StatelessWidget {
             width: 58,
             height: 58,
             decoration: BoxDecoration(
-              color: const Color(0xFFE9F1FF),
+              color: AppColors.infoLight,
               borderRadius: BorderRadius.circular(20),
             ),
-            child: const Icon(Icons.fact_check_outlined, color: _blue),
+            child: const Icon(
+              Icons.fact_check_outlined,
+              color: AppColors.trustBlue,
+            ),
           ),
           const SizedBox(height: 16),
           Text(
             'Aucun constat à examiner',
             style: theme.textTheme.titleMedium?.copyWith(
-              color: _navy,
+              color: AppColors.midnightNavy,
               fontWeight: FontWeight.w900,
             ),
           ),
@@ -846,7 +951,7 @@ class _EmptyView extends StatelessWidget {
             'Les constats acceptés par les deux parties apparaîtront ici.',
             textAlign: TextAlign.center,
             style: theme.textTheme.bodyMedium?.copyWith(
-              color: const Color(0xFF6B7D90),
+              color: AppColors.textMuted,
               fontWeight: FontWeight.w600,
             ),
           ),
@@ -874,7 +979,7 @@ class _ErrorView extends StatelessWidget {
           decoration: BoxDecoration(
             color: Colors.white,
             borderRadius: BorderRadius.circular(26),
-            border: Border.all(color: _cardBorder),
+            border: Border.all(color: AppColors.border),
           ),
           child: Column(
             mainAxisSize: MainAxisSize.min,
@@ -884,7 +989,9 @@ class _ErrorView extends StatelessWidget {
               Text(
                 message,
                 textAlign: TextAlign.center,
-                style: theme.textTheme.bodyMedium?.copyWith(color: _navy),
+                style: theme.textTheme.bodyMedium?.copyWith(
+                  color: AppColors.midnightNavy,
+                ),
               ),
               const SizedBox(height: 22),
               FilledButton.icon(

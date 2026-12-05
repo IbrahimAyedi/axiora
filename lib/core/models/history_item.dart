@@ -47,7 +47,7 @@ class HistoryItem {
       type: HistoryItemType.scan,
       referenceId: scan.id,
       title: scan.scanType.value,
-      subtitle: scan.notes ?? scan.ocrRawText ?? 'Scan in progress',
+      subtitle: scan.notes ?? scan.ocrRawText ?? 'Numérisation en cours',
       status: scan.status.value,
       createdAt: scan.createdAt,
     );
@@ -64,7 +64,7 @@ class HistoryItem {
       subtitle:
           constat.accidentLocation ??
           constat.accidentDescription ??
-          'Draft constat',
+          constat.workflowLabel,
       status: constat.status.value,
       createdAt: constat.createdAt,
     );

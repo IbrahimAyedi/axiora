@@ -1,8 +1,10 @@
+import '../utils/ocr_date_parser.dart';
+
 /// Three-tier confidence label shown to the user after OCR extraction.
 enum OcrConfidenceLevel {
-  good,   // score >= 70 — most fields detected, result is reliable
+  good, // score >= 70 — most fields detected, result is reliable
   medium, // score 40-69 — partial detection, user should review carefully
-  weak,   // score <  40 — very few fields detected, likely needs manual input
+  weak, // score <  40 — very few fields detected, likely needs manual input
 }
 
 // raw result mte3 OCR text recognition
@@ -11,34 +13,67 @@ class OcrTextResult {
   final String rawText;
   final List<String> lines;
   final DateTime processedAt;
+  final List<OcrTextLine> positionedLines;
+  final List<OcrTextLine> positionedElements;
 
   OcrTextResult({
     required this.rawText,
     required this.lines,
     required this.processedAt,
+    this.positionedLines = const [],
+    this.positionedElements = const [],
   });
+}
+
+/// Line positions let document parsers associate text printed sideways.
+class OcrTextLine {
+  const OcrTextLine({
+    required this.text,
+    required this.left,
+    required this.top,
+    required this.width,
+    required this.height,
+    this.angle,
+    this.confidence,
+    this.blockIndex,
+    this.symbols = const [],
+  });
+
+  final String text;
+  final double left;
+  final double top;
+  final double width;
+  final double height;
+  final double? angle;
+  final double? confidence;
+  final int? blockIndex;
+  final List<OcrTextLine> symbols;
 }
 
 /// Structured vehicle document data extracted from OCR
 class VehicleDocumentData {
+  final Set<String> uncertainFields;
   final String? ownerName;
   final String? plateNumber;
   final String? vin;
   final String? registrationNumber;
   final String? brand;
   final String? model;
+  final String? manufacturerType;
   final String? registrationDate;
   final String? rawText;
   final double confidence; // 0.0 to 1.0
-// data mte3 carte grise extracted mel OCR
+  // data mte3 carte grise extracted mel OCR
 
   VehicleDocumentData({
+    this.uncertainFields = const {},
     this.ownerName,
     this.plateNumber,
     this.vin,
     this.registrationNumber,
     this.brand,
     this.model,
+    this.manufacturerType,
     this.registrationDate,
     this.rawText,
     this.confidence = 0.0,
@@ -68,7 +103,9 @@ class VehicleDocumentData {
   /// 1980 and the current year (inclusive).
   bool get isRegistrationDatePlausible {
     if (registrationDate == null) return false;
-    final yearMatch = RegExp(r'\b(19[89]\d|20\d{2})\b').firstMatch(registrationDate!);
+    final yearMatch = RegExp(
+      r'\b(19[89]\d|20\d{2})\b',
+    ).firstMatch(registrationDate!);
     if (yearMatch == null) return false;
     final year = int.tryParse(yearMatch.group(1)!);
     return year != null && year >= 1980 && year <= DateTime.now().year;
@@ -97,6 +134,7 @@ class DriverLicenseData {
   final String? category;
   final String? rawText;
   final double confidence; // 0.0 to 1.0
+  final Set<String> uncertainFields;
 
   DriverLicenseData({
     this.fullName,
@@ -114,6 +152,7 @@ class DriverLicenseData {
     this.category,
     this.rawText,
     this.confidence = 0.0,
+    this.uncertainFields = const {},
   });
   // displayName yrajja3 fullName ken mawjoud, otherwise yjamma3 firstName w lastName
   String? get displayName {
@@ -129,9 +168,17 @@ class DriverLicenseData {
 
     return combined.isEmpty ? null : combined;
   }
+
   // true ken ma fama hatta data importante extracted
   bool get isEmpty =>
-      displayName == null && licenseNumber == null && nationalId == null;
+      displayName == null &&
+      licenseNumber == null &&
+      nationalId == null &&
+      dateOfBirth == null &&
+      birthPlace == null &&
+      issueDate == null &&
+      expiryDate == null &&
+      category == null;
 
   /// Translates the 0.0-1.0 [confidence] float to a three-tier label.
   OcrConfidenceLevel get confidenceLevel {
@@ -156,22 +203,20 @@ class DriverLicenseData {
   /// Returns true when [expiryDate] matches a common date pattern.
   bool get isExpiryDateValid {
     if (expiryDate == null) return false;
-    return RegExp(
-      r'\b\d{1,2}[./-]\d{1,2}[./-]\d{2,4}\b',
-    ).hasMatch(expiryDate!);
+    return RegExp(r'\b\d{1,2}[./-]\d{1,2}[./-]\d{2,4}\b').hasMatch(expiryDate!);
   }
 
   @override
   String toString() =>
-      'DriverLicenseData(name: $displayName, license: $licenseNumber, nationalId: $nationalId)';
+      'DriverLicenseData(confidence: $confidence, uncertainFields: $uncertainFields)';
 }
-
 
 /// // data mte3 assurance extracted mel OCR
 class InsuranceDocumentData {
   final String? insuranceNumber;
   final String? companyName;
   final String? policyHolderName;
+  final String? insuredAddress;
   final String? policyType;
   final String? contractNumber;
   final String? validFrom;
@@ -187,6 +232,7 @@ class InsuranceDocumentData {
     this.insuranceNumber,
     this.companyName,
     this.policyHolderName,
+    this.insuredAddress,
     this.policyType,
     this.contractNumber,
     this.validFrom,
@@ -216,21 +262,9 @@ class InsuranceDocumentData {
   /// Returns true when both [validFrom] and [validTo] contain date patterns
   /// and [validTo] appears to come after [validFrom].
   bool get areDatesConsistent {
-    if (validFrom == null || validTo == null) return false;
-    final datePattern = RegExp(r'\b(\d{1,2})[./-](\d{1,2})[./-](\d{2,4})\b');
-    final fromMatch = datePattern.firstMatch(validFrom!);
-    final toMatch = datePattern.firstMatch(validTo!);
-    if (fromMatch == null || toMatch == null) return false;
-    // Parse in a best-effort way; year is the last group
-    int? parseYear(RegExpMatch m) {
-      final raw = m.group(3)!;
-      final y = int.tryParse(raw);
-      return (y != null && y < 100) ? 2000 + y : y;
-    }
-    final fromYear = parseYear(fromMatch);
-    final toYear = parseYear(toMatch);
-    if (fromYear == null || toYear == null) return true; // can't verify
-    return toYear >= fromYear;
+    final from = OcrDateParser.tryParse(validFrom);
+    final to = OcrDateParser.tryParse(validTo);
+    return from != null && to != null && !to.isBefore(from);
   }
 
   /// Returns true when [insuranceNumber] is non-empty.

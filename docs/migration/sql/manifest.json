@@ -1,0 +1,37 @@
+[
+  {
+    "version": 1,
+    "filename": "V001__identity_profiles.sql",
+    "sha256": "85818472676522779d2cb5ce1050cfb52fb30f444407e98bf8dee586b918d6da"
+  },
+  {
+    "version": 2,
+    "filename": "V002__constats_forms_evidence.sql",
+    "sha256": "094e3ec1a7428af389cea964cdc7d84f2a4588e1ae64ca393b2a9899b35bad54"
+  },
+  {
+    "version": 3,
+    "filename": "V003__auth_audit_delivery.sql",
+    "sha256": "2a633a49908b3aa8c7817e3ed1a400e54fdb433d47767cef21cf7ebb8650130b"
+  },
+  {
+    "version": 4,
+    "filename": "V004__invariants_permissions.sql",
+    "sha256": "1c1caeb1739507a17073e6dfdea063ffe27ed1d6525f943246aa5174808b7222"
+  },
+  {
+    "version": 5,
+    "filename": "V005__reference_indexes_triggers.sql",
+    "sha256": "fc2eca2f21b4bebb66ab1b3a4789b98065df984095146e3fc43a17cb26119f4f"
+  },
+  {
+    "version": 6,
+    "filename": "V006__auth_registration_acl.sql",
+    "sha256": "ed5a2e5b450bef98dcf5e239ab1c8db9f2f4969efc7ec816940ca00cbd96f474"
+  },
+  {
+    "version": 7,
+    "filename": "V007__users_business_acl.sql",
+    "sha256": "4bdeb62bd92111218e58261e39c26e45f7047e35cdfaf3609a0b82a03ceaf126"
+  }
+]

@@ -1,0 +1,577 @@
+{
+  "conf": 0.25,
+  "cost_estimate": {
+    "complete": true,
+    "currency": "TND",
+    "estimations": [
+      {
+        "action": "repair",
+        "complete": true,
+        "damage_item_ids": [
+          "damage-0"
+        ],
+        "damage_types": [
+          "dent"
+        ],
+        "data_source": "prototype_repair_rules",
+        "max": 750,
+        "min": 250,
+        "options": {
+          "bas": {
+            "labor": 150,
+            "paint": 100,
+            "parts": 0,
+            "total": 250
+          },
+          "haut": {
+            "labor": 400,
+            "paint": 350,
+            "parts": 0,
+            "total": 750
+          },
+          "moyenne": {
+            "labor": 250,
+            "paint": 220,
+            "parts": 0,
+            "total": 470
+          }
+        },
+        "panel": "fender",
+        "panel_id": "panel-0",
+        "price_provenance": [],
+        "recommended": {
+          "labor": 400,
+          "paint": 350,
+          "parts": 0,
+          "total": 750
+        },
+        "recommended_level": "haut",
+        "severity": "élevée",
+        "warnings": []
+      },
+      {
+        "action": "repair",
+        "complete": true,
+        "damage_item_ids": [
+          "damage-1"
+        ],
+        "damage_types": [
+          "scratch"
+        ],
+        "data_source": "prototype_repair_rules",
+        "max": 570,
+        "min": 200,
+        "options": {
+          "bas": {
+            "labor": 80,
+            "paint": 120,
+            "parts": 0,
+            "total": 200
+          },
+          "haut": {
+            "labor": 220,
+            "paint": 350,
+            "parts": 0,
+            "total": 570
+          },
+          "moyenne": {
+            "labor": 140,
+            "paint": 220,
+            "parts": 0,
+            "total": 360
+          }
+        },
+        "panel": "front_door",
+        "panel_id": "panel-1",
+        "price_provenance": [],
+        "recommended": {
+          "labor": 80,
+          "paint": 120,
+          "parts": 0,
+          "total": 200
+        },
+        "recommended_level": "bas",
+        "severity": "faible",
+        "warnings": []
+      }
+    ],
+    "indicative": true,
+    "max": 1320,
+    "min": 450,
+    "pricing_basis": "Preserved AXIORA manual prototype prices and labor/paint rules; no live market quote.",
+    "recommended_total": 950,
+    "region": "Tunis",
+    "vehicle": {
+      "make": "Peugeot",
+      "model": "208",
+      "year": "Any"
+    },
+    "warning": "Estimation indicative de prototype, non contractuelle. Validation par un professionnel requise. Les montants incomplets excluent les pièces sans prix."
+  },
+  "damage_detected": true,
+  "detected_images_count": 1,
+  "estimated_cost": 950,
+  "images_count": 1,
+  "imgsz": 640,
+  "iou": 0.7,
+  "ok": true,
+  "pipeline": "PanelPilot",
+  "request_id": "9c35596812114399958b4ec41ed10d95",
+  "results": [
+    {
+      "annotated_image": "001_upload_detected.jpg",
+      "annotated_image_url": "/api/results/9c35596812114399958b4ec41ed10d95/001_upload_detected.jpg",
+      "best_confidence_by_class": {
+        "dent": 0.8492,
+        "scratch": 0.55
+      },
+      "classes_count": {
+        "dent": 1,
+        "scratch": 1
+      },
+      "cost_estimate": {
+        "complete": true,
+        "currency": "TND",
+        "estimations": [
+          {
+            "action": "repair",
+            "complete": true,
+            "damage_item_ids": [
+              "damage-0"
+            ],
+            "damage_types": [
+              "dent"
+            ],
+            "data_source": "prototype_repair_rules",
+            "max": 750,
+            "min": 250,
+            "options": {
+              "bas": {
+                "labor": 150,
+                "paint": 100,
+                "parts": 0,
+                "total": 250
+              },
+              "haut": {
+                "labor": 400,
+                "paint": 350,
+                "parts": 0,
+                "total": 750
+              },
+              "moyenne": {
+                "labor": 250,
+                "paint": 220,
+                "parts": 0,
+                "total": 470
+              }
+            },
+            "panel": "fender",
+            "panel_id": "panel-0",
+            "price_provenance": [],
+            "recommended": {
+              "labor": 400,
+              "paint": 350,
+              "parts": 0,
+              "total": 750
+            },
+            "recommended_level": "haut",
+            "severity": "élevée",
+            "warnings": []
+          },
+          {
+            "action": "repair",
+            "complete": true,
+            "damage_item_ids": [
+              "damage-1"
+            ],
+            "damage_types": [
+              "scratch"
+            ],
+            "data_source": "prototype_repair_rules",
+            "max": 570,
+            "min": 200,
+            "options": {
+              "bas": {
+                "labor": 80,
+                "paint": 120,
+                "parts": 0,
+                "total": 200
+              },
+              "haut": {
+                "labor": 220,
+                "paint": 350,
+                "parts": 0,
+                "total": 570
+              },
+              "moyenne": {
+                "labor": 140,
+                "paint": 220,
+                "parts": 0,
+                "total": 360
+              }
+            },
+            "panel": "front_door",
+            "panel_id": "panel-1",
+            "price_provenance": [],
+            "recommended": {
+              "labor": 80,
+              "paint": 120,
+              "parts": 0,
+              "total": 200
+            },
+            "recommended_level": "bas",
+            "severity": "faible",
+            "warnings": []
+          }
+        ],
+        "indicative": true,
+        "max": 1320,
+        "min": 450,
+        "pricing_basis": "Preserved AXIORA manual prototype prices and labor/paint rules; no live market quote.",
+        "recommended_total": 950,
+        "region": "Tunis",
+        "vehicle": {
+          "make": "Peugeot",
+          "model": "208",
+          "year": "Any"
+        },
+        "warning": "Estimation indicative de prototype, non contractuelle. Validation par un professionnel requise. Les montants incomplets excluent les pièces sans prix."
+      },
+      "cost_estimation": {
+        "complete": true,
+        "currency": "TND",
+        "estimations": [
+          {
+            "action": "repair",
+            "complete": true,
+            "damage_item_ids": [
+              "damage-0"
+            ],
+            "damage_types": [
+              "dent"
+            ],
+            "data_source": "prototype_repair_rules",
+            "max": 750,
+            "min": 250,
+            "options": {
+              "bas": {
+                "labor": 150,
+                "paint": 100,
+                "parts": 0,
+                "total": 250
+              },
+              "haut": {
+                "labor": 400,
+                "paint": 350,
+                "parts": 0,
+                "total": 750
+              },
+              "moyenne": {
+                "labor": 250,
+                "paint": 220,
+                "parts": 0,
+                "total": 470
+              }
+            },
+            "panel": "fender",
+            "panel_id": "panel-0",
+            "price_provenance": [],
+            "recommended": {
+              "labor": 400,
+              "paint": 350,
+              "parts": 0,
+              "total": 750
+            },
+            "recommended_level": "haut",
+            "severity": "élevée",
+            "warnings": []
+          },
+          {
+            "action": "repair",
+            "complete": true,
+            "damage_item_ids": [
+              "damage-1"
+            ],
+            "damage_types": [
+              "scratch"
+            ],
+            "data_source": "prototype_repair_rules",
+            "max": 570,
+            "min": 200,
+            "options": {
+              "bas": {
+                "labor": 80,
+                "paint": 120,
+                "parts": 0,
+                "total": 200
+              },
+              "haut": {
+                "labor": 220,
+                "paint": 350,
+                "parts": 0,
+                "total": 570
+              },
+              "moyenne": {
+                "labor": 140,
+                "paint": 220,
+                "parts": 0,
+                "total": 360
+              }
+            },
+            "panel": "front_door",
+            "panel_id": "panel-1",
+            "price_provenance": [],
+            "recommended": {
+              "labor": 80,
+              "paint": 120,
+              "parts": 0,
+              "total": 200
+            },
+            "recommended_level": "bas",
+            "severity": "faible",
+            "warnings": []
+          }
+        ],
+        "indicative": true,
+        "max": 1320,
+        "min": 450,
+        "pricing_basis": "Preserved AXIORA manual prototype prices and labor/paint rules; no live market quote.",
+        "recommended_total": 950,
+        "region": "Tunis",
+        "vehicle": {
+          "make": "Peugeot",
+          "model": "208",
+          "year": "Any"
+        },
+        "warning": "Estimation indicative de prototype, non contractuelle. Validation par un professionnel requise. Les montants incomplets excluent les pièces sans prix."
+      },
+      "damage_detected": true,
+      "damage_items": [
+        {
+          "also_touches": [],
+          "association_method": "mask_overlap",
+          "box": {
+            "height": 500,
+            "width": 388,
+            "x1": 267,
+            "x2": 655,
+            "y1": 230,
+            "y2": 730
+          },
+          "class_id": 0,
+          "class_name": "dent",
+          "confidence": 0.8492,
+          "confidence_percent": 84.92,
+          "cost_information": {
+            "action": "repair",
+            "complete": true,
+            "max": 750,
+            "min": 250,
+            "shared_panel_scope": true
+          },
+          "cost_scope_id": "panel-0",
+          "grouped_detection_count": 1,
+          "id": "damage-0",
+          "model_class_name": "dent",
+          "panel": "fender",
+          "panel_area_ratio": 0.6957,
+          "panel_confidence": 0.8104,
+          "panel_id": "panel-0",
+          "panel_overlap": 0.7119,
+          "review_required": false,
+          "severity": "élevée",
+          "severity_reasons": [
+            "damage_type:dent",
+            "visible_panel_coverage>=30%"
+          ]
+        },
+        {
+          "also_touches": [],
+          "association_method": "mask_overlap",
+          "box": {
+            "height": 150,
+            "width": 270,
+            "x1": 2,
+            "x2": 272,
+            "y1": 229,
+            "y2": 379
+          },
+          "class_id": 1,
+          "class_name": "scratch",
+          "confidence": 0.55,
+          "confidence_percent": 55.0,
+          "cost_information": {
+            "action": "repair",
+            "complete": true,
+            "max": 570,
+            "min": 200,
+            "shared_panel_scope": true
+          },
+          "cost_scope_id": "panel-1",
+          "grouped_detection_count": 1,
+          "id": "damage-1",
+          "model_class_name": "scratch",
+          "panel": "front_door",
+          "panel_area_ratio": 0.2054,
+          "panel_confidence": 0.803,
+          "panel_id": "panel-1",
+          "panel_overlap": 0.9961,
+          "review_required": false,
+          "severity": "faible",
+          "severity_reasons": [
+            "damage_type:scratch"
+          ]
+        }
+      ],
+      "detections": [
+        {
+          "also_touches": [],
+          "association_method": "mask_overlap",
+          "box": {
+            "height": 500,
+            "width": 388,
+            "x1": 267,
+            "x2": 655,
+            "y1": 230,
+            "y2": 730
+          },
+          "class_id": 0,
+          "class_name": "dent",
+          "confidence": 0.8492,
+          "confidence_percent": 84.92,
+          "cost_information": {
+            "action": "repair",
+            "complete": true,
+            "max": 750,
+            "min": 250,
+            "shared_panel_scope": true
+          },
+          "cost_scope_id": "panel-0",
+          "grouped_detection_count": 1,
+          "id": "damage-0",
+          "model_class_name": "dent",
+          "panel": "fender",
+          "panel_area_ratio": 0.6957,
+          "panel_confidence": 0.8104,
+          "panel_id": "panel-0",
+          "panel_overlap": 0.7119,
+          "review_required": false,
+          "severity": "élevée",
+          "severity_reasons": [
+            "damage_type:dent",
+            "visible_panel_coverage>=30%"
+          ]
+        },
+        {
+          "also_touches": [],
+          "association_method": "mask_overlap",
+          "box": {
+            "height": 150,
+            "width": 270,
+            "x1": 2,
+            "x2": 272,
+            "y1": 229,
+            "y2": 379
+          },
+          "class_id": 1,
+          "class_name": "scratch",
+          "confidence": 0.55,
+          "confidence_percent": 55.0,
+          "cost_information": {
+            "action": "repair",
+            "complete": true,
+            "max": 570,
+            "min": 200,
+            "shared_panel_scope": true
+          },
+          "cost_scope_id": "panel-1",
+          "grouped_detection_count": 1,
+          "id": "damage-1",
+          "model_class_name": "scratch",
+          "panel": "front_door",
+          "panel_area_ratio": 0.2054,
+          "panel_confidence": 0.803,
+          "panel_id": "panel-1",
+          "panel_overlap": 0.9961,
+          "review_required": false,
+          "severity": "faible",
+          "severity_reasons": [
+            "damage_type:scratch"
+          ]
+        }
+      ],
+      "detections_count": 2,
+      "estimated_cost": 950,
+      "image_shape": {
+        "height": 1000,
+        "width": 667
+      },
+      "original_image": "001_upload.jpg",
+      "parts": [
+        {
+          "area": 198526,
+          "class_id": 14,
+          "confidence": 0.8104,
+          "id": "panel-0",
+          "model_class_name": "Fender",
+          "name": "fender"
+        },
+        {
+          "area": 196397,
+          "class_id": 4,
+          "confidence": 0.803,
+          "id": "panel-1",
+          "model_class_name": "Front-door",
+          "name": "front_door"
+        },
+        {
+          "area": 82658,
+          "class_id": 11,
+          "confidence": 0.7477,
+          "id": "panel-2",
+          "model_class_name": "Back-wheel",
+          "name": "rear_wheel"
+        },
+        {
+          "area": 15796,
+          "class_id": 8,
+          "confidence": 0.718,
+          "id": "panel-3",
+          "model_class_name": "Front-window",
+          "name": "front_window"
+        },
+        {
+          "area": 15194,
+          "class_id": 5,
+          "confidence": 0.315,
+          "id": "panel-4",
+          "model_class_name": "Rocker-panel",
+          "name": "rocker_panel"
+        },
+        {
+          "area": 64440,
+          "class_id": 13,
+          "confidence": 0.2871,
+          "id": "panel-5",
+          "model_class_name": "Hood",
+          "name": "hood"
+        }
+      ],
+      "pipeline": "PanelPilot",
+      "processing_ms": {
+        "total": 1368.79
+      },
+      "raw_detections_count": 2,
+      "review_required": false,
+      "severity": "élevée",
+      "severity_reasons": [
+        "highest_grouped_finding"
+      ],
+      "severity_version": 2,
+      "status": "damage detected"
+    }
+  ],
+  "severity": "élevée",
+  "success": true,
+  "total_detections": 2
+}

@@ -1,13 +1,22 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:intl/intl.dart';
+import 'package:flutter_map/flutter_map.dart';
+import 'package:latlong2/latlong.dart';
 
 import '../../../../app/router/route_names.dart';
+import '../../../../app/theme/app_tokens.dart';
+import '../../../../core/models/official_constat_form.dart';
 import '../../../../core/providers/app_session_provider.dart';
 import '../../../../core/services/entity_extraction_service.dart';
+import '../../../../core/services/accident_location_service.dart';
+import '../../../../core/utils/constat_field_validation.dart';
 import '../../../../core/widgets/app_button.dart';
 import '../../../../core/widgets/app_page_scaffold.dart';
+import '../../../../core/widgets/axiora_page_header.dart';
+import '../../../../core/widgets/app_text_input.dart';
 import '../../../../core/widgets/section_card.dart';
 
 // screen mte3 accident information
@@ -27,9 +36,17 @@ class _AccidentInfoScreenState extends ConsumerState<AccidentInfoScreen> {
   final _locationController = TextEditingController();
   final _descriptionController = TextEditingController();
   final _notesController = TextEditingController();
+  final _injuriesController = TextEditingController();
+  final _otherDamageController = TextEditingController();
+  final _authorityController = TextEditingController();
+  final _reportController = TextEditingController();
+  bool _hasInjuries = false;
+  bool _hasOtherDamage = false;
+  bool _policeIntervened = false;
 
   // date w time mte3 accident
   DateTime? _selectedDateTime;
+  bool _showDateTimeError = false;
 
   // entities extracted mel accident description
   List<Map<String, dynamic>> _extractedEntities = [];
@@ -42,6 +59,8 @@ class _AccidentInfoScreenState extends ConsumerState<AccidentInfoScreen> {
 
   // focus node bech "Modifier manuellement" yfocus location field
   final _locationFocusNode = FocusNode();
+  late final MapController _mapController;
+  late final AccidentLocationCoordinator _locationCoordinator;
 
   @override
   void initState() {
@@ -49,17 +68,54 @@ class _AccidentInfoScreenState extends ConsumerState<AccidentInfoScreen> {
 
     // ninitializiw entity extraction service
     _entityService.initialize();
+    _mapController = MapController();
+    final initialDraft = ref.read(appSessionProvider).activeConstat;
+    final official = initialDraft?.officialForm;
+    final complementary = official?.complementary;
+    _hasInjuries = official?.hasInjuries ?? false;
+    _hasOtherDamage = official?.hasOtherMaterialDamage ?? false;
+    _policeIntervened = complementary?.policeIntervened ?? false;
+    final person = complementary?.injuredPeople.firstOrNull;
+    _injuriesController.text =
+        (person?['description'] ?? person?['injuryDetails'])?.toString() ?? '';
+    _otherDamageController.text =
+        complementary?.otherMaterialDamageDetails ?? '';
+    _authorityController.text = complementary?.authorityStation ?? '';
+    _reportController.text = complementary?.reportNumber ?? '';
+    final initialSelection =
+        initialDraft?.accidentLatitude != null &&
+            initialDraft?.accidentLongitude != null
+        ? AccidentLocationSelection(
+            latitude: initialDraft!.accidentLatitude!,
+            longitude: initialDraft.accidentLongitude!,
+            label: initialDraft.accidentLocation ?? '',
+          )
+        : null;
+    _locationCoordinator = AccidentLocationCoordinator(
+      service: ref.read(accidentLocationServiceProvider),
+      initialSelection: initialSelection,
+      persist: (selection) => ref
+          .read(appSessionProvider.notifier)
+          .saveAccidentLocation(
+            location: selection.label,
+            latitude: selection.latitude,
+            longitude: selection.longitude,
+          ),
+    );
 
     // Load existing data if available
     // ken fama active constat fih data 9dima, n3abbiw bih form
     WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
       final constat = ref.read(appSessionProvider).activeConstat;
       if (constat != null) {
         _selectedDateTime = constat.accidentDateTime;
         _locationController.text = constat.accidentLocation ?? '';
         _descriptionController.text = constat.accidentDescription ?? '';
         _notesController.text = constat.notes ?? '';
-        _extractedEntities = constat.extractedEntities ?? [];
+        _extractedEntities = _prepareExtractedEntities(
+          constat.extractedEntities ?? [],
+        );
         setState(() {});
       }
     });
@@ -71,10 +127,15 @@ class _AccidentInfoScreenState extends ConsumerState<AccidentInfoScreen> {
     _locationController.dispose();
     _descriptionController.dispose();
     _notesController.dispose();
+    _injuriesController.dispose();
+    _otherDamageController.dispose();
+    _authorityController.dispose();
+    _reportController.dispose();
 
     // nsakrou entity service
     _entityService.dispose();
     _locationFocusNode.dispose();
+    _locationCoordinator.dispose();
 
     super.dispose();
   }
@@ -110,6 +171,7 @@ class _AccidentInfoScreenState extends ConsumerState<AccidentInfoScreen> {
         time.hour,
         time.minute,
       );
+      _showDateTimeError = false;
     });
   }
 
@@ -140,8 +202,20 @@ class _AccidentInfoScreenState extends ConsumerState<AccidentInfoScreen> {
 
       if (!mounted) return;
 
+      final preparedEntities = _prepareExtractedEntities(entities);
+      final hasInvalidPhone = preparedEntities.any(
+        (entity) => entity['type'] == 'Phone' && entity['phoneValid'] != true,
+      );
+
       // nwarriw result lel user
-      if (entities.isEmpty) {
+      if (hasInvalidPhone) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text(tunisianPhoneValidationMessage),
+            backgroundColor: Colors.orange,
+          ),
+        );
+      } else if (entities.isEmpty) {
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(
             content: Text('No key details detected.'),
@@ -159,7 +233,7 @@ class _AccidentInfoScreenState extends ConsumerState<AccidentInfoScreen> {
 
       // nsajlou extracted entities fi state
       setState(() {
-        _extractedEntities = entities;
+        _extractedEntities = preparedEntities;
       });
     } catch (e) {
       // ken analysis tfشل
@@ -167,7 +241,9 @@ class _AccidentInfoScreenState extends ConsumerState<AccidentInfoScreen> {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
-          content: Text('Could not analyze details. Please try again.'),
+          content: Text(
+            'Analyse ML Kit indisponible. Vérifiez la connexion pour le premier téléchargement du modèle français, puis réessayez.',
+          ),
           backgroundColor: Colors.red,
         ),
       );
@@ -181,25 +257,119 @@ class _AccidentInfoScreenState extends ConsumerState<AccidentInfoScreen> {
     }
   }
 
+  List<Map<String, dynamic>> _prepareExtractedEntities(
+    Iterable<Map<String, dynamic>> entities,
+  ) {
+    return entities.map((source) {
+      final entity = Map<String, dynamic>.from(source);
+      if (entity['type'] == 'Phone') {
+        final normalized = normalizeTunisianPhone(entity['text']?.toString());
+        entity['phoneValid'] = normalized != null;
+        if (normalized != null) entity['text'] = normalized;
+      }
+      return entity;
+    }).toList();
+  }
+
   // tsajel accident details w temchi lel driver info step
-  void _saveAndContinue() {
+  Future<void> _saveAndContinue() async {
+    if (_selectedDateTime == null) {
+      setState(() => _showDateTimeError = true);
+    }
     // nvalidiw form
-    if (!_formKey.currentState!.validate()) {
+    if (!_formKey.currentState!.validate() || _selectedDateTime == null) {
       return;
     }
 
+    _extractedEntities = _prepareExtractedEntities(_extractedEntities);
+
     // nsajlou data fi app session active constat
     final notifier = ref.read(appSessionProvider.notifier);
-    notifier.saveAccidentDetails(
+    final official =
+        ref.read(appSessionProvider).activeConstat?.officialForm ??
+        const OfficialConstatForm();
+    final people = [...official.complementary.injuredPeople];
+    if (_hasInjuries && _injuriesController.text.trim().isNotEmpty) {
+      final updated = {
+        ...?people.firstOrNull,
+        'description': _injuriesController.text.trim(),
+      };
+      if (people.isEmpty) {
+        people.add(updated);
+      } else {
+        people[0] = updated;
+      }
+    }
+    await notifier.saveAccidentDetails(
       dateTime: _selectedDateTime,
       location: _locationController.text.trim(),
+      latitude: _locationCoordinator.selection?.latitude,
+      longitude: _locationCoordinator.selection?.longitude,
       description: _descriptionController.text.trim(),
       notes: _notesController.text.trim(),
       extractedEntities: _extractedEntities.isEmpty ? null : _extractedEntities,
+      officialForm: official.copyWith(
+        hasInjuries: _hasInjuries,
+        hasOtherMaterialDamage: _hasOtherDamage,
+        complementary: ComplementaryDeclaration.fromJson({
+          ...official.complementary.toJson(),
+          'injuredPeople': people,
+          'otherMaterialDamageDetails': _otherDamageController.text.trim(),
+          'policeIntervened': _policeIntervened,
+          'authorityStation': _authorityController.text.trim(),
+          'reportNumber': _reportController.text.trim(),
+        }),
+      ),
     );
+
+    if (!mounted) return;
 
     // nemchiw lel driver info screen
     context.push(RouteNames.driverInfoPath);
+  }
+
+  Future<void> _useDeviceLocation() async {
+    setState(() {});
+    final success = await _locationCoordinator.useCurrentLocation();
+    if (!mounted) return;
+    final selection = _locationCoordinator.selection;
+    if (success && selection != null) {
+      _locationController.text = selection.label;
+      setState(() {});
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) {
+          _mapController.move(
+            LatLng(selection.latitude, selection.longitude),
+            16,
+          );
+        }
+      });
+      if (selection.reverseGeocodingFailed) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text(
+              'Position GPS trouvée. Adresse indisponible : vous pouvez modifier le lieu manuellement.',
+            ),
+          ),
+        );
+      }
+      return;
+    }
+    setState(() {});
+    final message = switch (_locationCoordinator.lastFailure) {
+      AccidentLocationFailure.serviceDisabled =>
+        'Activez le service de localisation puis réessayez.',
+      AccidentLocationFailure.permissionDenied =>
+        'Permission de localisation refusée. La saisie manuelle reste disponible.',
+      AccidentLocationFailure.permissionDeniedForever =>
+        'Permission refusée définitivement. Activez-la dans les réglages ou saisissez le lieu manuellement.',
+      AccidentLocationFailure.timeout =>
+        'Le GPS ne répond pas. Réessayez ou saisissez le lieu manuellement.',
+      _ => 'Position indisponible. Vous pouvez saisir le lieu manuellement.',
+    };
+    ScaffoldMessenger.of(
+      context,
+    ).showSnackBar(SnackBar(content: Text(message)));
   }
 
   @override
@@ -213,65 +383,19 @@ class _AccidentInfoScreenState extends ConsumerState<AccidentInfoScreen> {
       title: 'Informations accident',
       subtitle: 'Informations accident',
       currentStep: 2,
-      totalSteps: 8,
+      totalSteps: 9,
       body: Form(
         key: _formKey,
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            // hero card mte3 accident step
-            Container(
-              padding: const EdgeInsets.all(24),
-              decoration: BoxDecoration(
-                gradient: isDark
-                    ? LinearGradient(
-                        colors: [
-                          theme.colorScheme.surface,
-                          theme.colorScheme.surface.withValues(alpha: 0.8),
-                        ],
-                        begin: Alignment.topLeft,
-                        end: Alignment.bottomRight,
-                      )
-                    : const LinearGradient(
-                        colors: [Color(0xFFFFF5EA), Color(0xFFFFFCF7)],
-                        begin: Alignment.topLeft,
-                        end: Alignment.bottomRight,
-                      ),
-                borderRadius: BorderRadius.circular(28),
-                border: Border.all(color: theme.dividerColor),
-              ),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  // warning icon
-                  Icon(
-                    Icons.warning_amber_rounded,
-                    size: 40,
-                    color: isDark
-                        ? Colors.orange.shade300
-                        : Colors.orange.shade700,
-                  ),
-                  const SizedBox(height: 20),
-
-                  // title
-                  Text(
-                    'Informations accident',
-                    style: theme.textTheme.headlineSmall?.copyWith(
-                      color: theme.colorScheme.onSurface,
-                    ),
-                  ),
-                  const SizedBox(height: 10),
-
-                  Text(
-                    'Renseignez les circonstances de l\'accident : date, lieu et description.',
-                    style: theme.textTheme.bodyMedium?.copyWith(
-                      color: theme.colorScheme.onSurface.withValues(alpha: 0.8),
-                    ),
-                  ),
-                ],
-              ),
+            const AxioraPageHeader(
+              title: 'Informations accident',
+              icon: Icons.warning_amber_rounded,
+              subtitle:
+                  'Renseignez les circonstances de l’accident : date, lieu et description.',
             ),
-            const SizedBox(height: 16),
+            const SizedBox(height: AppSpacing.md),
 
             // section mte3 date w time
             SectionCard(
@@ -295,6 +419,16 @@ class _AccidentInfoScreenState extends ConsumerState<AccidentInfoScreen> {
                       alignment: Alignment.centerLeft,
                     ),
                   ),
+                  if (_showDateTimeError) ...[
+                    const SizedBox(height: 8),
+                    Text(
+                      'La date et l\'heure de l\'accident sont requises.',
+                      style: TextStyle(
+                        color: Theme.of(context).colorScheme.error,
+                        fontSize: 12,
+                      ),
+                    ),
+                  ],
                 ],
               ),
             ),
@@ -324,18 +458,15 @@ class _AccidentInfoScreenState extends ConsumerState<AccidentInfoScreen> {
                   ValueListenableBuilder<TextEditingValue>(
                     valueListenable: _locationController,
                     builder: (context, value, _) {
+                      final selection = _locationCoordinator.selection;
                       return _LocationMapPreview(
                         location: value.text.trim(),
-                        onGpsPressed: () {
-                          ScaffoldMessenger.of(context).showSnackBar(
-                            const SnackBar(
-                              content: Text(
-                                'La localisation GPS sera disponible prochainement.',
-                              ),
-                              behavior: SnackBarBehavior.floating,
-                            ),
-                          );
-                        },
+                        position: selection == null
+                            ? null
+                            : LatLng(selection.latitude, selection.longitude),
+                        mapController: _mapController,
+                        isLocating: _locationCoordinator.isLocating,
+                        onGpsPressed: _useDeviceLocation,
                         onManualPressed: () =>
                             _locationFocusNode.requestFocus(),
                       );
@@ -371,7 +502,9 @@ class _AccidentInfoScreenState extends ConsumerState<AccidentInfoScreen> {
 
                   // button ybda ML Kit entity extraction
                   AppButton(
-                    label: _isAnalyzing ? 'Analyse en cours...' : 'Analyser les détails',
+                    label: _isAnalyzing
+                        ? 'Analyse en cours...'
+                        : 'Analyser les détails',
                     icon: Icons.auto_awesome,
                     variant: AppButtonVariant.secondary,
                     onPressed: _isAnalyzing ? null : _analyzeDetails,
@@ -388,7 +521,44 @@ class _AccidentInfoScreenState extends ConsumerState<AccidentInfoScreen> {
                     Wrap(
                       spacing: 8,
                       runSpacing: 8,
-                      children: _extractedEntities.map((entity) {
+                      children: _extractedEntities.asMap().entries.map((entry) {
+                        final index = entry.key;
+                        final entity = entry.value;
+                        if (entity['type'] == 'Phone') {
+                          return SizedBox(
+                            width: 300,
+                            child: TextFormField(
+                              key: ValueKey(
+                                'extracted-phone-$index-${entity['text']}',
+                              ),
+                              initialValue: entity['text']?.toString() ?? '',
+                              keyboardType: TextInputType.phone,
+                              inputFormatters: [
+                                FilteringTextInputFormatter.allow(
+                                  RegExp(r'[0-9+\s-]'),
+                                ),
+                              ],
+                              autovalidateMode: AutovalidateMode.always,
+                              validator: validateTunisianPhone,
+                              onChanged: (value) {
+                                entity['text'] = value;
+                                final normalized = normalizeTunisianPhone(
+                                  value,
+                                );
+                                entity['phoneValid'] = normalized != null;
+                                if (normalized != null && normalized != value) {
+                                  entity['text'] = normalized;
+                                  setState(() {});
+                                }
+                              },
+                              decoration: const InputDecoration(
+                                labelText:
+                                    'T\u00e9l\u00e9phone d\u00e9tect\u00e9',
+                                prefixIcon: Icon(Icons.phone),
+                              ),
+                            ),
+                          );
+                        }
                         return Chip(
                           avatar: Icon(
                             _getEntityIcon(entity['type'] as String),
@@ -424,6 +594,75 @@ class _AccidentInfoScreenState extends ConsumerState<AccidentInfoScreen> {
             ),
             const SizedBox(height: 16),
 
+            SectionCard(
+              title: 'Blessés, autres dégâts et intervention',
+              child: Column(
+                children: [
+                  SwitchListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: const Text('Il y a des blessés'),
+                    value: _hasInjuries,
+                    onChanged: (value) => setState(() => _hasInjuries = value),
+                  ),
+                  if (_hasInjuries)
+                    AppTextInput(
+                      label: 'Détails des blessés',
+                      controller: _injuriesController,
+                      maxLines: 2,
+                      validator: (value) =>
+                          (value ?? '').trim().isEmpty &&
+                              (ref
+                                      .read(appSessionProvider)
+                                      .activeConstat
+                                      ?.officialForm
+                                      .complementary
+                                      .injuredPeople
+                                      .isEmpty ??
+                                  true)
+                          ? 'Renseignez les détails des blessés.'
+                          : null,
+                    ),
+                  SwitchListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: const Text('Il y a d’autres dégâts matériels'),
+                    value: _hasOtherDamage,
+                    onChanged: (value) =>
+                        setState(() => _hasOtherDamage = value),
+                  ),
+                  if (_hasOtherDamage)
+                    AppTextInput(
+                      label: 'Détails des autres dégâts',
+                      controller: _otherDamageController,
+                      maxLines: 2,
+                      validator: _requiredDeclaration,
+                    ),
+                  SwitchListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: const Text(
+                      'La police ou la Garde nationale est intervenue',
+                    ),
+                    value: _policeIntervened,
+                    onChanged: (value) =>
+                        setState(() => _policeIntervened = value),
+                  ),
+                  if (_policeIntervened) ...[
+                    AppTextInput(
+                      label: 'Unité ou poste de l’autorité',
+                      controller: _authorityController,
+                      validator: _requiredDeclaration,
+                    ),
+                    const SizedBox(height: 12),
+                    AppTextInput(
+                      label: 'Numéro du procès-verbal',
+                      controller: _reportController,
+                      validator: _requiredDeclaration,
+                    ),
+                  ],
+                ],
+              ),
+            ),
+            const SizedBox(height: 16),
+
             // section mte3 next action
             SectionCard(
               title: 'Actions',
@@ -441,7 +680,7 @@ class _AccidentInfoScreenState extends ConsumerState<AccidentInfoScreen> {
                     label: 'Retour à l\'introduction',
                     icon: Icons.arrow_back_rounded,
                     variant: AppButtonVariant.secondary,
-                    onPressed: () => context.push(RouteNames.constatIntroPath),
+                    onPressed: () => context.pop(),
                   ),
                 ],
               ),
@@ -471,217 +710,121 @@ class _AccidentInfoScreenState extends ConsumerState<AccidentInfoScreen> {
   }
 }
 
+String? _requiredDeclaration(String? value) =>
+    (value ?? '').trim().isEmpty ? 'Ce champ est obligatoire.' : null;
+
 // ── Premium fake-map location preview ────────────────────────────────────────
 
 class _LocationMapPreview extends StatelessWidget {
   const _LocationMapPreview({
     required this.location,
+    required this.position,
+    required this.mapController,
+    required this.isLocating,
     required this.onGpsPressed,
     required this.onManualPressed,
   });
 
   final String location;
+  final LatLng? position;
+  final MapController mapController;
+  final bool isLocating;
   final VoidCallback onGpsPressed;
   final VoidCallback onManualPressed;
 
-  bool get _hasLocation => location.isNotEmpty;
-
   @override
   Widget build(BuildContext context) {
+    final center = position ?? const LatLng(34.0, 9.0);
     return ClipRRect(
       borderRadius: BorderRadius.circular(16),
       child: Column(
         children: [
-          // ── Map area ──────────────────────────────────────────────────
           SizedBox(
-            height: 148,
-            child: Stack(
-              fit: StackFit.expand,
+            height: 210,
+            child: FlutterMap(
+              mapController: mapController,
+              options: MapOptions(
+                initialCenter: center,
+                initialZoom: position == null ? 5.8 : 16,
+              ),
               children: [
-                // Background gradient
-                Container(
-                  decoration: const BoxDecoration(
-                    gradient: LinearGradient(
-                      colors: [Color(0xFFDCEEFB), Color(0xFFC8E0F7)],
-                      begin: Alignment.topLeft,
-                      end: Alignment.bottomRight,
+                TileLayer(
+                  urlTemplate: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+                  userAgentPackageName: 'com.example.smart_constat',
+                ),
+                if (position != null)
+                  MarkerLayer(
+                    markers: [
+                      Marker(
+                        point: position!,
+                        width: 52,
+                        height: 52,
+                        child: const Icon(
+                          Icons.location_on_rounded,
+                          size: 44,
+                          color: Color(0xFFD32F2F),
+                          shadows: [Shadow(blurRadius: 5, color: Colors.white)],
+                        ),
+                      ),
+                    ],
+                  ),
+                const Positioned(
+                  left: 4,
+                  right: 4,
+                  bottom: 4,
+                  child: Align(
+                    alignment: Alignment.bottomRight,
+                    child: ColoredBox(
+                      color: Colors.white,
+                      child: Padding(
+                        padding: EdgeInsets.all(3),
+                        child: Text(
+                          '© OpenStreetMap contributors',
+                          style: TextStyle(fontSize: 10, color: Colors.black),
+                        ),
+                      ),
                     ),
                   ),
                 ),
-
-                // Grid + road lines
-                const CustomPaint(painter: _MapGridPainter()),
-
-                // Centre: pin + label
-                Column(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  children: [
-                    // Pin halo
-                    Container(
-                      width: 52,
-                      height: 52,
-                      decoration: BoxDecoration(
-                        color: _hasLocation
-                            ? const Color(0xFF1769AA).withValues(alpha: 0.14)
-                            : const Color(0xFF6B7280).withValues(alpha: 0.10),
-                        shape: BoxShape.circle,
-                      ),
-                      alignment: Alignment.center,
-                      child: Icon(
-                        Icons.location_on_rounded,
-                        size: 30,
-                        color: _hasLocation
-                            ? const Color(0xFF1769AA)
-                            : const Color(0xFF9CA3AF),
-                      ),
-                    ),
-                    const SizedBox(height: 8),
-                    // "Position de l'accident" label
-                    Text(
-                      'Position de l\'accident',
-                      style: TextStyle(
-                        fontFamily: 'Inter',
-                        fontSize: 11,
-                        fontWeight: FontWeight.w600,
-                        color: _hasLocation
-                            ? const Color(0xFF0B2D4D)
-                            : const Color(0xFF9CA3AF),
-                        letterSpacing: 0.2,
-                      ),
-                    ),
-                    const SizedBox(height: 5),
-                    // Location pill
-                    Container(
-                      constraints: const BoxConstraints(maxWidth: 230),
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 12,
-                        vertical: 4,
-                      ),
-                      decoration: BoxDecoration(
-                        color: _hasLocation
-                            ? Colors.white.withValues(alpha: 0.88)
-                            : Colors.white.withValues(alpha: 0.60),
-                        borderRadius: BorderRadius.circular(20),
-                        border: Border.all(
-                          color: _hasLocation
-                              ? const Color(0xFF1769AA).withValues(alpha: 0.18)
-                              : const Color(0xFFD8E2EE),
-                        ),
-                      ),
-                      child: Text(
-                        _hasLocation ? location : 'Aucune position renseignée',
-                        style: TextStyle(
-                          fontFamily: 'Inter',
-                          fontSize: 12,
-                          color: _hasLocation
-                              ? const Color(0xFF0B2D4D)
-                              : const Color(0xFF9CA3AF),
-                          fontWeight: _hasLocation
-                              ? FontWeight.w600
-                              : FontWeight.w400,
-                        ),
-                        textAlign: TextAlign.center,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                      ),
-                    ),
-                  ],
-                ),
-
-                // Top-right: "Carte" badge
-                Positioned(
-                  top: 10,
-                  right: 10,
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 8,
-                      vertical: 4,
-                    ),
-                    decoration: BoxDecoration(
-                      color: Colors.white.withValues(alpha: 0.84),
-                      borderRadius: BorderRadius.circular(8),
-                      border: Border.all(
-                        color: const Color(0xFF1769AA).withValues(alpha: 0.14),
-                      ),
-                    ),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Icon(
-                          Icons.layers_outlined,
-                          size: 11,
-                          color: const Color(0xFF1769AA).withValues(alpha: 0.7),
-                        ),
-                        const SizedBox(width: 4),
-                        Text(
-                          'Carte',
-                          style: TextStyle(
-                            fontFamily: 'Inter',
-                            fontSize: 10,
-                            fontWeight: FontWeight.w600,
-                            color: const Color(0xFF1769AA).withValues(
-                              alpha: 0.8,
-                            ),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-
-                // Top-left: status pill (only when location is set)
-                if (_hasLocation)
+                if (location.isNotEmpty)
                   Positioned(
-                    top: 10,
                     left: 10,
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 8,
-                        vertical: 4,
-                      ),
-                      decoration: BoxDecoration(
-                        color: const Color(0xFF2E7D32).withValues(alpha: 0.12),
-                        borderRadius: BorderRadius.circular(8),
-                        border: Border.all(
-                          color: const Color(0xFF2E7D32).withValues(alpha: 0.25),
-                        ),
-                      ),
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Container(
-                            width: 6,
-                            height: 6,
-                            decoration: const BoxDecoration(
-                              color: Color(0xFF2E7D32),
-                              shape: BoxShape.circle,
-                            ),
+                    top: 10,
+                    right: 10,
+                    child: IgnorePointer(
+                      child: Align(
+                        alignment: Alignment.topLeft,
+                        child: Container(
+                          constraints: const BoxConstraints(maxWidth: 300),
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 10,
+                            vertical: 6,
                           ),
-                          const SizedBox(width: 5),
-                          const Text(
-                            'Renseigné',
-                            style: TextStyle(
-                              fontFamily: 'Inter',
-                              fontSize: 10,
+                          decoration: BoxDecoration(
+                            color: Colors.white.withValues(alpha: 0.9),
+                            borderRadius: BorderRadius.circular(10),
+                          ),
+                          child: Text(
+                            location,
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              color: Color(0xFF0B2D4D),
+                              fontSize: 11,
                               fontWeight: FontWeight.w600,
-                              color: Color(0xFF2E7D32),
                             ),
                           ),
-                        ],
+                        ),
                       ),
                     ),
                   ),
               ],
             ),
           ),
-
-          // ── Action strip ──────────────────────────────────────────────
           Container(
             decoration: const BoxDecoration(
               color: Color(0xFFF4F7FB),
-              border: Border(
-                top: BorderSide(color: Color(0xFFD8E2EE)),
-              ),
+              border: Border(top: BorderSide(color: Color(0xFFD8E2EE))),
             ),
             child: IntrinsicHeight(
               child: Row(
@@ -689,9 +832,11 @@ class _LocationMapPreview extends StatelessWidget {
                   Expanded(
                     child: _MapActionButton(
                       icon: Icons.my_location_rounded,
-                      label: 'Utiliser ma position',
+                      label: isLocating
+                          ? 'Localisation…'
+                          : 'Utiliser ma position',
                       color: const Color(0xFF1769AA),
-                      onTap: onGpsPressed,
+                      onTap: isLocating ? () {} : onGpsPressed,
                     ),
                   ),
                   const VerticalDivider(
@@ -716,8 +861,6 @@ class _LocationMapPreview extends StatelessWidget {
     );
   }
 }
-
-// ── Single action button in the strip ────────────────────────────────────────
 
 class _MapActionButton extends StatelessWidget {
   const _MapActionButton({
@@ -764,57 +907,3 @@ class _MapActionButton extends StatelessWidget {
 }
 
 // ── Map grid painter ──────────────────────────────────────────────────────────
-
-class _MapGridPainter extends CustomPainter {
-  const _MapGridPainter();
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    final gridPaint = Paint()
-      ..color = const Color(0xFF1769AA).withValues(alpha: 0.07)
-      ..strokeWidth = 1.0;
-
-    const step = 26.0;
-    for (double y = 0; y <= size.height; y += step) {
-      canvas.drawLine(Offset(0, y), Offset(size.width, y), gridPaint);
-    }
-    for (double x = 0; x <= size.width; x += step) {
-      canvas.drawLine(Offset(x, 0), Offset(x, size.height), gridPaint);
-    }
-
-    // Thicker "road" lines simulating streets
-    final roadPaint = Paint()
-      ..color = const Color(0xFF38BDF8).withValues(alpha: 0.22)
-      ..strokeWidth = 3.0
-      ..strokeCap = StrokeCap.round;
-
-    canvas.drawLine(
-      Offset(0, size.height * 0.44),
-      Offset(size.width, size.height * 0.44),
-      roadPaint,
-    );
-    canvas.drawLine(
-      Offset(size.width * 0.36, 0),
-      Offset(size.width * 0.36, size.height),
-      roadPaint,
-    );
-
-    // Secondary thinner road
-    final roadPaint2 = Paint()
-      ..color = const Color(0xFF1769AA).withValues(alpha: 0.10)
-      ..strokeWidth = 1.8;
-    canvas.drawLine(
-      Offset(0, size.height * 0.70),
-      Offset(size.width, size.height * 0.70),
-      roadPaint2,
-    );
-    canvas.drawLine(
-      Offset(size.width * 0.65, 0),
-      Offset(size.width * 0.65, size.height),
-      roadPaint2,
-    );
-  }
-
-  @override
-  bool shouldRepaint(_MapGridPainter oldDelegate) => false;
-}

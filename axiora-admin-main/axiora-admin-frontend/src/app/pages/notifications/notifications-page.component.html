@@ -1,0 +1,123 @@
+<section class="hero">
+  <div>
+    <p class="eyebrow">Notifications</p>
+    <h1>Centre de notifications</h1>
+    <p class="lead">Messages privés destinés au compte administrateur connecté.</p>
+  </div>
+  <button type="button" (click)="retry()">Actualiser</button>
+</section>
+@if (loading) {
+  <div class="state" data-testid="notifications-loading">Chargement des notifications…</div>
+} @else if (error) {
+  <div class="state state--error" data-testid="notifications-error">
+    <strong>{{
+      error === 'permission-denied' ? 'Accès refusé' : 'Notifications indisponibles'
+    }}</strong>
+    <p>Aucun contenu privé n’a été conservé.</p>
+    <button type="button" (click)="retry()">Réessayer</button>
+  </div>
+} @else {
+  <section class="summary">
+    <article>
+      <span>Chargées</span><strong data-testid="notification-count">{{ items.length }}</strong>
+    </article>
+    <article>
+      <span>Non lues dans cette fenêtre</span
+      ><strong data-testid="unread-count">{{ unreadCount }}</strong>
+    </article>
+  </section>
+  @if (limited) {
+    <div class="notice" data-testid="notifications-limit">
+      Les 50 notifications les plus récentes sont affichées. Le compteur concerne cette fenêtre.
+    </div>
+  }
+  @if (actionError) {
+    <div class="action-error" role="alert">{{ actionError }}</div>
+  }
+  <section class="toolbar" [formGroup]="filtersForm">
+    <label
+      ><span>Rechercher</span
+      ><input
+        data-testid="notification-search"
+        formControlName="search"
+        (input)="applyFilters()"
+        placeholder="Titre, message, type…" /></label
+    ><label
+      ><span>État</span
+      ><select
+        data-testid="notification-state-filter"
+        formControlName="state"
+        (change)="applyFilters()"
+      >
+        <option value="">Toutes</option>
+        <option value="unread">Non lues</option>
+        <option value="read">Lues</option>
+      </select></label
+    ><button type="button" class="ghost" (click)="resetFilters()">Effacer</button>
+  </section>
+  @if (filteredItems().length === 0) {
+    <div class="state empty" data-testid="notifications-empty">
+      Aucune notification dans la sélection.
+    </div>
+  }
+  <section class="notification-list" data-testid="notification-list">
+    @for (item of paginatedItems(); track item.id) {
+      <article
+        class="notification-card"
+        [class.notification-card--unread]="!item.read"
+        [attr.data-notification-id]="item.id"
+      >
+        <header>
+          <div>
+            <span class="type">{{ typeLabel(item.type) }}</span>
+            @if (!item.read) {
+              <span class="unread-dot">Non lue</span>
+            }
+          </div>
+          <time>{{ dateLabel(item.createdAt) }}</time>
+        </header>
+        <h2>{{ item.title }}</h2>
+        <p class="message">{{ item.message }}</p>
+        @if (item.malformed) {
+          <p class="warning" data-testid="malformed-notification">
+            Notification incomplète : les actions non vérifiables sont désactivées.
+          </p>
+        }
+        <dl>
+          <dt>Identifiant</dt>
+          <dd>{{ item.id }}</dd>
+          @if (item.constatId) {
+            <dt>Constat</dt>
+            <dd>{{ item.constatId }}</dd>
+          }
+          @if (item.insuranceRequestId) {
+            <dt>Demande d’assurance</dt>
+            <dd>{{ item.insuranceRequestId }}</dd>
+          }
+        </dl>
+        <footer>
+          @if (!item.read && !item.malformed) {
+            <button type="button" class="ghost" (click)="markRead(item)">Marquer comme lue</button>
+          }
+          @if (routeFor(item)) {
+            <button type="button" (click)="open(item)">Ouvrir la ressource</button>
+          }
+        </footer>
+      </article>
+    }
+  </section>
+  @if (filteredItems().length > pageSize) {
+    <footer class="pagination">
+      <button type="button" (click)="setPage(currentPage - 1)" [disabled]="currentPage === 1">
+        Précédent</button
+      ><span>Page {{ currentPage }} / {{ totalPages() }}</span
+      ><button
+        type="button"
+        (click)="setPage(currentPage + 1)"
+        [disabled]="currentPage === totalPages()"
+      >
+        Suivant
+      </button>
+    </footer>
+  }
+}

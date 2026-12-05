@@ -1,228 +1,146 @@
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
-import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../../../app/router/route_names.dart';
-import '../../../../core/storage/cache_keys.dart';
+import '../../../../app/theme/app_colors.dart';
+import '../../../../app/theme/app_theme.dart';
+import '../../../../app/theme/app_tokens.dart';
+import '../../../../core/widgets/axiora_reveal.dart';
+import '../../../../core/services/local_backend.dart';
+import '../../../../core/providers/app_session_provider.dart';
 
-class SplashScreen extends StatefulWidget {
+class SplashScreen extends ConsumerStatefulWidget {
   const SplashScreen({super.key});
 
   @override
-  State<SplashScreen> createState() => _SplashScreenState();
+  ConsumerState<SplashScreen> createState() => _SplashScreenState();
 }
 
-class _SplashScreenState extends State<SplashScreen> {
+class _SplashScreenState extends ConsumerState<SplashScreen> {
   bool _showButtons = false;
 
   @override
   void initState() {
     super.initState();
-    Future<void>.delayed(const Duration(milliseconds: 900), _checkSession);
+    WidgetsBinding.instance.addPostFrameCallback((_) => _checkSession());
   }
 
   Future<void> _checkSession() async {
     if (!mounted) return;
 
+    if (LocalBackendConfig.enabled) {
+      context.go(
+        ref.read(localAuthProvider) == null
+            ? RouteNames.loginPath
+            : RouteNames.homePath,
+      );
+      return;
+    }
+    User? currentUser;
     try {
-      final prefs = await SharedPreferences.getInstance();
-      final rememberMe = prefs.getBool(CacheKeys.rememberMe) ?? false;
-      final currentUser = FirebaseAuth.instance.currentUser;
-
-      if (!mounted) return;
-
-      if (currentUser != null && rememberMe) {
-        context.go(RouteNames.homePath);
-        return;
-      }
-
-      if (currentUser != null) await FirebaseAuth.instance.signOut();
-    } catch (_) {}
+      final auth = ref.read(appSessionAuthProvider);
+      currentUser = auth.currentUser;
+      // The initial event arrives after Firebase restores the saved session.
+      currentUser = await auth.authStateChanges().first;
+    } catch (_) {
+      // A temporary auth service failure must not discard a saved session.
+    }
 
     if (!mounted) return;
+    if (currentUser != null) {
+      context.go(
+        currentUser.emailVerified
+            ? RouteNames.homePath
+            : RouteNames.emailVerificationPath,
+      );
+      return;
+    }
     setState(() => _showButtons = true);
   }
 
   @override
   Widget build(BuildContext context) {
+    final text = Theme.of(context).textTheme;
     return AnnotatedRegion<SystemUiOverlayStyle>(
-      value: const SystemUiOverlayStyle(
-        statusBarColor: Colors.transparent,
-        statusBarIconBrightness: Brightness.light,
-        statusBarBrightness: Brightness.dark,
-      ),
+      value: AppTheme.navySystemUi,
       child: Scaffold(
-        backgroundColor: const Color(0xFF071D33),
-        body: Stack(
-          fit: StackFit.expand,
-          children: [
-            // ── Background image ────────────────────────────────────────────
-            Image.asset(
-              'assets/images/bg_auth_dark.jpg',
-              fit: BoxFit.cover,
-            ),
-
-            // ── Dark navy overlay ──────────────────────────────────────────
-            Container(
-              decoration: const BoxDecoration(
-                gradient: LinearGradient(
-                  colors: [
-                    Color(0xCC071D33), // top — 80 % navy
-                    Color(0xE6071D33), // mid — 90 % navy
-                    Color(0xF5071D33), // bottom — 96 % navy
-                  ],
-                  begin: Alignment.topCenter,
-                  end: Alignment.bottomCenter,
-                  stops: [0.0, 0.55, 1.0],
+        backgroundColor: AppColors.midnightNavy,
+        body: DecoratedBox(
+          decoration: const BoxDecoration(gradient: AppGradients.splash),
+          child: SafeArea(
+            child: LayoutBuilder(
+              builder: (context, constraints) => SingleChildScrollView(
+                child: ConstrainedBox(
+                  constraints: BoxConstraints(minHeight: constraints.maxHeight),
+                  child: Center(
+                    child: Container(
+                      constraints: const BoxConstraints(maxWidth: 420),
+                      padding: const EdgeInsets.all(AppSpacing.xl),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          AxioraReveal(
+                            child: Column(
+                              children: [
+                                ClipRRect(
+                                  borderRadius: BorderRadius.circular(
+                                    AppRadius.hero,
+                                  ),
+                                  child: Image.asset(
+                                    'assets/images/logo.png',
+                                    width: 88,
+                                    height: 88,
+                                    cacheWidth: 264,
+                                    excludeFromSemantics: true,
+                                  ),
+                                ),
+                                const SizedBox(height: AppSpacing.lg),
+                                Text(
+                                  'Axiora',
+                                  style: text.displaySmall?.copyWith(
+                                    color: AppColors.darkTextPrimary,
+                                  ),
+                                ),
+                                const SizedBox(height: AppSpacing.xs),
+                                Text(
+                                  'Votre constat automobile',
+                                  textAlign: TextAlign.center,
+                                  style: text.bodyLarge?.copyWith(
+                                    color: AppColors.darkTextSecondary,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                          const SizedBox(height: AppSpacing.xxl),
+                          AnimatedSwitcher(
+                            duration: AppMotion.resolve(
+                              context,
+                              AppMotion.standard,
+                            ),
+                            child: _showButtons
+                                ? const _CtaButtons()
+                                : const _LoadingIndicator(),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
                 ),
               ),
             ),
-
-            // ── Content ─────────────────────────────────────────────────────
-            SafeArea(
-              child: Padding(
-                padding: const EdgeInsets.fromLTRB(28, 0, 28, 36),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    const Spacer(flex: 2),
-
-                    // ── Logo ─────────────────────────────────────────────────
-                    Container(
-                      width: 72,
-                      height: 72,
-                      decoration: BoxDecoration(
-                        color: Colors.white.withValues(alpha: 0.12),
-                        borderRadius: BorderRadius.circular(22),
-                        border: Border.all(
-                          color: Colors.white.withValues(alpha: 0.22),
-                          width: 1.2,
-                        ),
-                      ),
-                      alignment: Alignment.center,
-                      child: const Icon(
-                        Icons.shield_outlined,
-                        color: Color(0xFF38BDF8),
-                        size: 38,
-                      ),
-                    ),
-                    const SizedBox(height: 26),
-
-                    // ── Title ────────────────────────────────────────────────
-                    const Text(
-                      'Axiora',
-                      style: TextStyle(
-                        fontFamily: 'Inter',
-                        fontSize: 48,
-                        fontWeight: FontWeight.w800,
-                        color: Colors.white,
-                        letterSpacing: -1.0,
-                        height: 1.05,
-                      ),
-                    ),
-                    const SizedBox(height: 14),
-
-                    // ── Subtitle ─────────────────────────────────────────────
-                    Text(
-                      'Votre constat intelligent,\nrapide et sécurisé.',
-                      style: TextStyle(
-                        fontFamily: 'Inter',
-                        fontSize: 17,
-                        fontWeight: FontWeight.w400,
-                        color: Colors.white.withValues(alpha: 0.80),
-                        height: 1.55,
-                      ),
-                    ),
-                    const SizedBox(height: 28),
-
-                    // ── Feature chips ─────────────────────────────────────────
-                    const Wrap(
-                      spacing: 8,
-                      runSpacing: 8,
-                      children: [
-                        _FeatureChip(label: 'OCR documents'),
-                        _FeatureChip(label: 'Analyse IA'),
-                        _FeatureChip(label: 'Validation rapide'),
-                      ],
-                    ),
-
-                    const Spacer(flex: 3),
-
-                    // ── CTA buttons or loader ─────────────────────────────────
-                    AnimatedSwitcher(
-                      duration: const Duration(milliseconds: 320),
-                      child: _showButtons
-                          ? _CtaButtons(key: const ValueKey('buttons'))
-                          : const _LoadingIndicator(key: ValueKey('loader')),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-          ],
+          ),
         ),
       ),
     );
   }
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Feature chip
-// ─────────────────────────────────────────────────────────────────────────────
-
-class _FeatureChip extends StatelessWidget {
-  const _FeatureChip({required this.label});
-
-  final String label;
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
-      decoration: BoxDecoration(
-        color: Colors.white.withValues(alpha: 0.10),
-        borderRadius: BorderRadius.circular(999),
-        border: Border.all(
-          color: Colors.white.withValues(alpha: 0.18),
-          width: 1,
-        ),
-      ),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Container(
-            width: 6,
-            height: 6,
-            decoration: const BoxDecoration(
-              color: Color(0xFF38BDF8),
-              shape: BoxShape.circle,
-            ),
-          ),
-          const SizedBox(width: 8),
-          Text(
-            label,
-            style: const TextStyle(
-              fontFamily: 'Inter',
-              fontSize: 12,
-              fontWeight: FontWeight.w500,
-              color: Colors.white,
-              letterSpacing: 0.1,
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// CTA buttons (shown after session check)
-// ─────────────────────────────────────────────────────────────────────────────
 
 class _CtaButtons extends StatelessWidget {
-  const _CtaButtons({super.key});
+  const _CtaButtons();
 
   @override
   Widget build(BuildContext context) {
@@ -236,7 +154,7 @@ class _CtaButtons extends StatelessWidget {
             onPressed: () => context.go(RouteNames.loginPath),
             style: ElevatedButton.styleFrom(
               backgroundColor: Colors.white,
-              foregroundColor: const Color(0xFF0B2D4D),
+              foregroundColor: AppColors.deepNavy,
               elevation: 0,
               shape: RoundedRectangleBorder(
                 borderRadius: BorderRadius.circular(16),
@@ -287,7 +205,7 @@ class _CtaButtons extends StatelessWidget {
 // ─────────────────────────────────────────────────────────────────────────────
 
 class _LoadingIndicator extends StatelessWidget {
-  const _LoadingIndicator({super.key});
+  const _LoadingIndicator();
 
   @override
   Widget build(BuildContext context) {
@@ -296,7 +214,7 @@ class _LoadingIndicator extends StatelessWidget {
         width: 26,
         height: 26,
         child: CircularProgressIndicator(
-          color: Color(0xFF38BDF8),
+          color: AppColors.aiCyan,
           strokeWidth: 2.5,
         ),
       ),

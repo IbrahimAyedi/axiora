@@ -1,0 +1,154 @@
+<section class="hero">
+  <div>
+    <p class="eyebrow">Utilisateurs</p>
+    <h1>Annuaire sécurisé</h1>
+  </div>
+  <button type="button" (click)="retry()">Actualiser</button>
+</section>
+@if (loading) {
+  <div class="state" data-testid="users-loading">Chargement des utilisateurs…</div>
+} @else if (error) {
+  <div class="state state--error" data-testid="users-error">
+    <strong>{{ error === 'permission-denied' ? 'Accès refusé' : 'Annuaire indisponible' }}</strong>
+    <p>Les données utilisateur n’ont pas été chargées.</p>
+    <button type="button" (click)="retry()">Réessayer</button>
+  </div>
+} @else {
+  @if (limited) {
+    <div class="notice" data-testid="users-limit">
+      Les 50 premiers profils, classés par UID, sont affichés.
+    </div>
+  }
+  <section class="toolbar" [formGroup]="filtersForm">
+    <label
+      ><span>Rechercher</span
+      ><input
+        data-testid="user-search"
+        formControlName="search"
+        (input)="applyFilters()"
+        placeholder="Nom, email, UID…"
+    /></label>
+    <label
+      ><span>Rôle</span
+      ><select data-testid="role-filter" formControlName="role" (change)="applyFilters()">
+        <option value="">Tous</option>
+        <option value="admin">Administrateur</option>
+        <option value="user">Utilisateur</option>
+        <option value="unassigned">Non attribué</option>
+        <option value="unknown">Inconnu</option>
+      </select></label
+    >
+    <button type="button" class="ghost" (click)="resetFilters()">Effacer</button>
+  </section>
+  <section class="directory-layout">
+    <article class="panel">
+      <header class="panel__header">
+        <div>
+          <h2>Profils chargés</h2>
+          <span data-testid="user-count">{{ filteredUsers().length }} sur {{ users.length }}</span>
+        </div>
+      </header>
+      @if (filteredUsers().length === 0) {
+        <div class="empty" data-testid="users-empty">Aucun profil ne correspond aux filtres.</div>
+      }
+      <div class="user-list" data-testid="user-directory">
+        @for (user of paginatedUsers(); track user.id) {
+          <button
+            type="button"
+            class="user-row"
+            [class.selected]="user.id === selectedId"
+            (click)="selectUser(user.id)"
+            [attr.data-user-id]="user.id"
+          >
+            <span class="avatar">{{ user.displayName.charAt(0).toUpperCase() }}</span
+            ><span class="identity"
+              ><strong>{{ user.displayName }}</strong
+              ><small>{{ user.email || 'Email non renseigné' }}</small
+              ><code>{{ user.id }}</code></span
+            ><span [class]="'role role--' + user.role">{{ roleLabel(user.role) }}</span>
+          </button>
+        }
+      </div>
+      @if (filteredUsers().length > pageSize) {
+        <footer class="pagination">
+          <button type="button" (click)="setPage(currentPage - 1)" [disabled]="currentPage === 1">
+            Précédent</button
+          ><span>Page {{ currentPage }} / {{ totalPages() }}</span
+          ><button
+            type="button"
+            (click)="setPage(currentPage + 1)"
+            [disabled]="currentPage === totalPages()"
+          >
+            Suivant
+          </button>
+        </footer>
+      }
+    </article>
+    <aside class="panel detail" data-testid="user-detail">
+      @if (!selectedId) {
+        <div class="empty">Sélectionnez un profil pour l’inspecter.</div>
+      } @else if (selectedUser; as user) {
+        <header class="panel__header">
+          <div>
+            <p class="eyebrow">Détail en lecture seule</p>
+            <h2>{{ user.displayName }}</h2>
+          </div>
+          <button type="button" class="ghost" (click)="closeDetail()">Fermer</button>
+        </header>
+        @if (user.malformed) {
+          <div class="warning" data-testid="malformed-warning">
+            Ce document est incomplet ou son UID ne correspond pas. Les valeurs affichées ne sont
+            pas utilisées pour accorder un accès.
+          </div>
+        }
+        @if (user.role === 'unknown') {
+          <div class="warning">Le rôle stocké n’est pas reconnu et ne confère aucun privilège.</div>
+        }
+        <section>
+          <h3>Profil</h3>
+          <dl>
+            <dt>UID du document</dt>
+            <dd>{{ user.id }}</dd>
+            <dt>Prénom</dt>
+            <dd>{{ user.firstName || 'Non renseigné' }}</dd>
+            <dt>Nom</dt>
+            <dd>{{ user.lastName || 'Non renseigné' }}</dd>
+            <dt>Email</dt>
+            <dd>{{ user.email || 'Non renseigné' }}</dd>
+            <dt>Téléphone</dt>
+            <dd>{{ user.phone || 'Non renseigné' }}</dd>
+          </dl>
+        </section>
+        <section>
+          <h3>Rôle / accès</h3>
+          <dl>
+            <dt>Rôle Firestore</dt>
+            <dd>{{ roleLabel(user.role) }}</dd>
+            <dt>Profil racine</dt>
+            <dd>{{ user.malformed ? 'À vérifier' : 'Présent' }}</dd>
+          </dl>
+        </section>
+        <section>
+          <h3>Assurance</h3>
+          <dl>
+            <dt>Numéro actuel</dt>
+            <dd>{{ user.insuranceNumber || 'Non renseigné' }}</dd>
+          </dl>
+        </section>
+        <section>
+          <h3>Compte</h3>
+          <dl>
+            <dt>Créé le</dt>
+            <dd>{{ dateLabel(user.createdAt) }}</dd>
+          </dl>
+        </section>
+      } @else {
+        <div class="empty" data-testid="user-not-found">
+          <strong>Profil introuvable</strong>
+          <p>Ce profil n’est pas présent dans la fenêtre chargée.</p>
+          <button type="button" (click)="closeDetail()">Retour à l’annuaire</button>
+        </div>
+      }
+    </aside>
+  </section>
+}

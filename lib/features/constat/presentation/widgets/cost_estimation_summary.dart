@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../../../../core/models/document_scan.dart';
 import '../../data/models/damage_prediction.dart';
+import 'repair_estimate_values.dart';
 
 const _summaryBorder = Color(0xFFD8E2EE);
 const _summaryBackground = Color(0xFFF4F7FB);
@@ -134,31 +135,17 @@ class _CostBlock extends StatelessWidget {
                   ],
                 ),
               ),
-              if (estimation.recommendedLevel != null)
-                _Pill(label: 'Niveau ${estimation.recommendedLevel!}'),
             ],
           ),
-          if (estimation.recommendedTotal != null) ...[
-            const SizedBox(height: 14),
-            Text(
-              '${estimation.recommendedTotal!.toStringAsFixed(0)} TND',
-              style: theme.textTheme.headlineSmall?.copyWith(
-                color: _summaryGreen,
-                fontWeight: FontWeight.w900,
-              ),
-            ),
-          ],
-          if (estimation.options.isNotEmpty) ...[
+          if (estimation.hasEstimation ||
+              estimation.partEstimates.isNotEmpty) ...[
             const SizedBox(height: 12),
-            Wrap(
-              spacing: 8,
-              runSpacing: 8,
-              children: estimation.options.entries.map((entry) {
-                return _CostOption(
-                  label: _cap(entry.key),
-                  value: '${entry.value.toStringAsFixed(0)} TND',
-                );
-              }).toList(),
+            RepairEstimateValues(
+              estimation: estimation,
+              backgroundColor: _summaryBackground,
+              borderColor: _summaryBorder,
+              labelColor: _summaryMuted,
+              valueColor: _summaryNavy,
             ),
           ],
           const SizedBox(height: 12),
@@ -215,73 +202,6 @@ class _CostBlock extends StatelessWidget {
                 ),
               ),
           ],
-        ],
-      ),
-    );
-  }
-}
-
-class _Pill extends StatelessWidget {
-  const _Pill({required this.label});
-
-  final String label;
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-      decoration: BoxDecoration(
-        color: const Color(0xFFEAF7F0),
-        borderRadius: BorderRadius.circular(999),
-        border: Border.all(color: _summaryGreen.withValues(alpha: 0.22)),
-      ),
-      child: Text(
-        label,
-        style: Theme.of(context).textTheme.labelSmall?.copyWith(
-          color: _summaryGreen,
-          fontWeight: FontWeight.w800,
-        ),
-      ),
-    );
-  }
-}
-
-class _CostOption extends StatelessWidget {
-  const _CostOption({required this.label, required this.value});
-
-  final String label;
-  final String value;
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-      decoration: BoxDecoration(
-        color: _summaryBackground,
-        borderRadius: BorderRadius.circular(14),
-        border: Border.all(color: _summaryBorder),
-      ),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text(
-            label,
-            style: theme.textTheme.labelSmall?.copyWith(
-              color: _summaryMuted,
-              fontWeight: FontWeight.w600,
-            ),
-          ),
-          const SizedBox(height: 2),
-          Text(
-            value,
-            style: theme.textTheme.labelMedium?.copyWith(
-              color: _summaryNavy,
-              fontWeight: FontWeight.w900,
-            ),
-          ),
         ],
       ),
     );
@@ -373,9 +293,4 @@ double? _toDouble(Object? value) {
   if (value is num) return value.toDouble();
   if (value is String) return double.tryParse(value);
   return null;
-}
-
-String _cap(String value) {
-  if (value.isEmpty) return value;
-  return '${value[0].toUpperCase()}${value.substring(1)}';
 }

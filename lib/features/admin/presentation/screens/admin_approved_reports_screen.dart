@@ -4,15 +4,9 @@ import 'package:go_router/go_router.dart';
 import 'package:intl/intl.dart';
 
 import '../../../../app/router/route_names.dart';
+import '../../../../app/theme/app_colors.dart';
 
 // ── Palette ───────────────────────────────────────────────────────────────────
-const _pageBackground = Color(0xFFF4F7FB);
-const _cardBorder = Color(0xFFD8E2EE);
-const _navy = Color(0xFF123A63);
-const _blue = Color(0xFF1E6BD6);
-const _green = Color(0xFF1F8A5B);
-const _amber = Color(0xFFB7791F);
-const _textMuted = Color(0xFF627387);
 
 class AdminApprovedReportsScreen extends StatefulWidget {
   const AdminApprovedReportsScreen({super.key});
@@ -77,12 +71,8 @@ class _AdminApprovedReportsScreenState
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      backgroundColor: _pageBackground,
+      backgroundColor: AppColors.background,
       appBar: AppBar(
-        backgroundColor: _pageBackground,
-        elevation: 0,
-        surfaceTintColor: Colors.transparent,
-        foregroundColor: _navy,
         title: const Text(
           'Rapports approuvés',
           style: TextStyle(fontWeight: FontWeight.w800),
@@ -131,10 +121,10 @@ class _HeaderCard extends StatelessWidget {
       decoration: BoxDecoration(
         color: Colors.white,
         borderRadius: BorderRadius.circular(24),
-        border: Border.all(color: _cardBorder),
+        border: Border.all(color: AppColors.border),
         boxShadow: [
           BoxShadow(
-            color: _navy.withValues(alpha: 0.06),
+            color: AppColors.midnightNavy.withValues(alpha: 0.06),
             blurRadius: 20,
             offset: const Offset(0, 10),
           ),
@@ -146,10 +136,13 @@ class _HeaderCard extends StatelessWidget {
             width: 44,
             height: 44,
             decoration: BoxDecoration(
-              color: const Color(0xFFEAF7F0),
+              color: AppColors.successLight,
               borderRadius: BorderRadius.circular(16),
             ),
-            child: const Icon(Icons.verified_outlined, color: _green),
+            child: const Icon(
+              Icons.verified_outlined,
+              color: AppColors.success,
+            ),
           ),
           const SizedBox(width: 14),
           Expanded(
@@ -161,7 +154,7 @@ class _HeaderCard extends StatelessWidget {
                   style: TextStyle(
                     fontSize: 16,
                     fontWeight: FontWeight.w900,
-                    color: _navy,
+                    color: AppColors.midnightNavy,
                   ),
                 ),
                 const SizedBox(height: 2),
@@ -170,7 +163,7 @@ class _HeaderCard extends StatelessWidget {
                   style: TextStyle(
                     fontSize: 13,
                     fontWeight: FontWeight.w600,
-                    color: _textMuted,
+                    color: AppColors.textMuted,
                   ),
                 ),
               ],
@@ -179,16 +172,16 @@ class _HeaderCard extends StatelessWidget {
           Container(
             padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
             decoration: BoxDecoration(
-              color: _pageBackground,
+              color: AppColors.background,
               borderRadius: BorderRadius.circular(999),
-              border: Border.all(color: _cardBorder),
+              border: Border.all(color: AppColors.border),
             ),
             child: Text(
               '$count dossiers',
               style: const TextStyle(
                 fontSize: 12,
                 fontWeight: FontWeight.w700,
-                color: _navy,
+                color: AppColors.midnightNavy,
               ),
             ),
           ),
@@ -253,10 +246,10 @@ class _ReportCard extends StatelessWidget {
           padding: const EdgeInsets.all(18),
           decoration: BoxDecoration(
             borderRadius: BorderRadius.circular(24),
-            border: Border.all(color: _cardBorder),
+            border: Border.all(color: AppColors.border),
             boxShadow: [
               BoxShadow(
-                color: _navy.withValues(alpha: 0.04),
+                color: AppColors.midnightNavy.withValues(alpha: 0.04),
                 blurRadius: 14,
                 offset: const Offset(0, 6),
               ),
@@ -275,7 +268,7 @@ class _ReportCard extends StatelessWidget {
                       style: const TextStyle(
                         fontSize: 15,
                         fontWeight: FontWeight.w900,
-                        color: _navy,
+                        color: AppColors.midnightNavy,
                       ),
                     ),
                   ),
@@ -286,16 +279,18 @@ class _ReportCard extends StatelessWidget {
                       vertical: 5,
                     ),
                     decoration: BoxDecoration(
-                      color: const Color(0xFFEAF7F0),
+                      color: AppColors.successLight,
                       borderRadius: BorderRadius.circular(999),
-                      border: Border.all(color: _green.withValues(alpha: 0.24)),
+                      border: Border.all(
+                        color: AppColors.success.withValues(alpha: 0.24),
+                      ),
                     ),
                     child: const Text(
                       'Approuvé',
                       style: TextStyle(
                         fontSize: 11,
                         fontWeight: FontWeight.w900,
-                        color: _green,
+                        color: AppColors.success,
                       ),
                     ),
                   ),
@@ -317,15 +312,23 @@ class _ReportCard extends StatelessWidget {
               Container(
                 padding: const EdgeInsets.all(12),
                 decoration: BoxDecoration(
-                  color: _pageBackground,
+                  color: AppColors.background,
                   borderRadius: BorderRadius.circular(16),
-                  border: Border.all(color: _cardBorder),
+                  border: Border.all(color: AppColors.border),
                 ),
                 child: Column(
                   children: [
-                    _PartyRow(letter: 'A', name: partyAName, color: _blue),
+                    _PartyRow(
+                      letter: 'A',
+                      name: partyAName,
+                      color: AppColors.trustBlue,
+                    ),
                     const SizedBox(height: 6),
-                    _PartyRow(letter: 'B', name: partyBName, color: _green),
+                    _PartyRow(
+                      letter: 'B',
+                      name: partyBName,
+                      color: AppColors.success,
+                    ),
                   ],
                 ),
               ),
@@ -342,7 +345,7 @@ class _ReportCard extends StatelessWidget {
                             style: TextStyle(
                               fontSize: 12,
                               fontWeight: FontWeight.w600,
-                              color: _textMuted,
+                              color: AppColors.textMuted,
                             ),
                           ),
                   ),
@@ -352,7 +355,7 @@ class _ReportCard extends StatelessWidget {
                       onPressed: () =>
                           context.push(RouteNames.adminConstatDetailPath(id)),
                       style: FilledButton.styleFrom(
-                        backgroundColor: _navy,
+                        backgroundColor: AppColors.midnightNavy,
                         foregroundColor: Colors.white,
                         padding: const EdgeInsets.symmetric(
                           horizontal: 14,
@@ -430,7 +433,7 @@ class _MetaLine extends StatelessWidget {
       padding: const EdgeInsets.only(bottom: 4),
       child: Row(
         children: [
-          Icon(icon, size: 14, color: _textMuted),
+          Icon(icon, size: 14, color: AppColors.textMuted),
           const SizedBox(width: 6),
           Expanded(
             child: Text(
@@ -440,7 +443,7 @@ class _MetaLine extends StatelessWidget {
               style: const TextStyle(
                 fontSize: 12,
                 fontWeight: FontWeight.w600,
-                color: _textMuted,
+                color: AppColors.textMuted,
               ),
             ),
           ),
@@ -491,7 +494,7 @@ class _PartyRow extends StatelessWidget {
             style: const TextStyle(
               fontSize: 13,
               fontWeight: FontWeight.w700,
-              color: _navy,
+              color: AppColors.midnightNavy,
             ),
           ),
         ),
@@ -510,14 +513,18 @@ class _CostPill extends StatelessWidget {
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
       decoration: BoxDecoration(
-        color: const Color(0xFFEAF7F0),
+        color: AppColors.successLight,
         borderRadius: BorderRadius.circular(14),
-        border: Border.all(color: _green.withValues(alpha: 0.2)),
+        border: Border.all(color: AppColors.success.withValues(alpha: 0.2)),
       ),
       child: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
-          const Icon(Icons.payments_outlined, size: 15, color: _green),
+          const Icon(
+            Icons.payments_outlined,
+            size: 15,
+            color: AppColors.success,
+          ),
           const SizedBox(width: 6),
           Flexible(
             child: Text(
@@ -527,7 +534,7 @@ class _CostPill extends StatelessWidget {
               style: const TextStyle(
                 fontSize: 13,
                 fontWeight: FontWeight.w900,
-                color: _green,
+                color: AppColors.success,
               ),
             ),
           ),
@@ -548,14 +555,14 @@ class _EmptyView extends StatelessWidget {
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
-          Icon(Icons.verified_outlined, size: 52, color: _textMuted),
+          Icon(Icons.verified_outlined, size: 52, color: AppColors.textMuted),
           SizedBox(height: 12),
           Text(
             'Aucun rapport approuvé pour le moment.',
             style: TextStyle(
               fontSize: 15,
               fontWeight: FontWeight.w600,
-              color: _textMuted,
+              color: AppColors.textMuted,
             ),
           ),
         ],
@@ -578,7 +585,7 @@ class _ErrorView extends StatelessWidget {
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            const Icon(Icons.error_outline, size: 48, color: _amber),
+            const Icon(Icons.error_outline, size: 48, color: AppColors.warning),
             const SizedBox(height: 12),
             Text(
               message,
@@ -586,13 +593,15 @@ class _ErrorView extends StatelessWidget {
               style: const TextStyle(
                 fontSize: 14,
                 fontWeight: FontWeight.w600,
-                color: _navy,
+                color: AppColors.midnightNavy,
               ),
             ),
             const SizedBox(height: 16),
             FilledButton.icon(
               onPressed: onRetry,
-              style: FilledButton.styleFrom(backgroundColor: _navy),
+              style: FilledButton.styleFrom(
+                backgroundColor: AppColors.midnightNavy,
+              ),
               icon: const Icon(Icons.refresh_rounded, size: 18),
               label: const Text('Réessayer'),
             ),

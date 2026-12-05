@@ -10,7 +10,6 @@ abstract final class RouteNames {
   static const ocrTest = 'ocr-test';
   static const scanCarteGrise = 'scan-carte-grise';
   static const carteGriseResult = 'carte-grise-result';
-  static const carteGriseAutofill = 'carte-grise-autofill';
   static const scanPermis = 'scan-permis';
   static const permisResult = 'permis-result';
   static const scanAssurance = 'scan-assurance';
@@ -27,7 +26,9 @@ abstract final class RouteNames {
   static const driverInfo = 'driver-info';
   static const vehicleInfo = 'vehicle-info';
   static const insuranceInfo = 'insurance-info';
+  static const officialForm = 'official-form';
   static const photosDamage = 'photos-damage';
+  static const accidentReconstruction = 'accident-reconstruction';
   static const constatReview = 'constat-review';
   static const constatSignature = 'constat-signature';
   static const constatSuccess = 'constat-success';
@@ -37,9 +38,14 @@ abstract final class RouteNames {
   static const adminConstatDetail = 'admin-constat-detail';
   static const adminUsers = 'admin-users';
   static const adminApprovedReports = 'admin-approved-reports';
+  static const emailVerification = 'email-verification';
+  static const insuranceProfile = 'insurance-profile';
+  static const insuranceChangeRequest = 'insurance-change-request';
+  static const adminInsuranceRequests = 'admin-insurance-requests';
 
   // paths mte3 routes, houma URLs eli yesta3melhom GoRouter
   static const splashPath = '/';
+  static const emailVerificationPath = '/email-verification';
   static const loginPath = '/login';
   static const registerPath = '/register';
   static const homePath = '/home';
@@ -47,7 +53,6 @@ abstract final class RouteNames {
   static const ocrTestPath = '/ocr-test';
   static const scanCarteGrisePath = '/scan-carte-grise';
   static const carteGriseResultPath = '/carte-grise-result';
-  static const carteGriseAutofillPath = '/carte-grise-autofill';
   static const scanPermisPath = '/scan-permis';
   static const permisResultPath = '/permis-result';
   static const scanAssurancePath = '/scan-assurance';
@@ -57,6 +62,11 @@ abstract final class RouteNames {
   static const resultPath = '/result';
   static const historyPath = '/history';
   static const profilePath = '/profile';
+  static const driverProfilePath = '/profile/driver';
+  static const vehicleProfilePath = '/profile/vehicle';
+  static const insuranceProfilePath = '/profile/insurance';
+  static const insuranceChangeRequestPath = '/profile/insurance-change-request';
+  static const adminInsuranceRequestsPath = '/admin/insurance-requests';
   static const settingsPath = '/settings';
   static const aboutPath = '/about';
   static const constatIntroPath = '/constat';
@@ -64,7 +74,9 @@ abstract final class RouteNames {
   static const driverInfoPath = '/constat/driver-info';
   static const vehicleInfoPath = '/constat/vehicle-info';
   static const insuranceInfoPath = '/constat/insurance-info';
+  static const officialFormPath = '/constat/official-form';
   static const photosDamagePath = '/constat/photos-damage';
+  static const accidentReconstructionPath = '/constat/reconstitution';
   static const constatReviewPath = '/constat/review';
   static const constatSignaturePath = '/constat/signature';
   static const constatSuccessPath = '/constat/success';

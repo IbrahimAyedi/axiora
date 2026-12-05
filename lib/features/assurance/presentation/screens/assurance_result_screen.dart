@@ -1,20 +1,53 @@
 import 'package:flutter/material.dart';
+
+import '../../../../app/theme/app_tokens.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
 import '../../../../app/router/route_names.dart';
+import '../../../../core/models/document_scan.dart';
+import '../../../../core/models/insurance_scan_origin.dart';
+import '../../../../core/widgets/document_field_origin.dart';
 import '../../../../core/providers/app_session_provider.dart';
+import '../../../../core/services/document_ai_service.dart';
+import '../../../../core/services/insurance_confirmation_mapper.dart';
+import '../../../../core/services/insurance_ocr_adapter.dart';
+import '../../../../core/services/insurance_vehicle_comparison.dart';
 import '../../../../core/widgets/app_button.dart';
 import '../../../../core/widgets/app_page_scaffold.dart';
 import '../../../../core/widgets/app_text_input.dart';
-import '../../../../core/widgets/ocr_debug_panel.dart';
 import '../../../../core/widgets/section_card.dart';
 
-/// Confirmation/edit screen shown after insurance document OCR.
-/// The user can correct extracted fields before they are committed to the
-/// insurance profile and the active constat draft.
+const _importantReviewKeys = <String>{
+  'contractNumber',
+  'companyName',
+  'insuredFullName',
+  'startDate',
+  'endDate',
+};
+
+const _visibleInsuranceFieldKeys = <String>{
+  'contractNumber',
+  'companyName',
+  'insuredFullName',
+  'startDate',
+  'endDate',
+};
+bool insuranceFieldNeedsReview(
+  String key,
+  String value,
+  Map<String, double> fieldConfidence,
+) =>
+    (_importantReviewKeys.contains(key) && value.trim().isEmpty) ||
+    (fieldConfidence.containsKey(key) && fieldConfidence[key]! < 0.70);
+
+const _vinMismatchMessage = 'Incohérence entre la carte grise et l’assurance';
+
 class AssuranceResultScreen extends ConsumerStatefulWidget {
-  const AssuranceResultScreen({super.key});
+  const AssuranceResultScreen({super.key, this.origin, this.existingFields});
+
+  final String? origin;
+  final Map<String, String>? existingFields;
 
   @override
   ConsumerState<AssuranceResultScreen> createState() =>
@@ -22,216 +55,483 @@ class AssuranceResultScreen extends ConsumerStatefulWidget {
 }
 
 class _AssuranceResultScreenState extends ConsumerState<AssuranceResultScreen> {
-  final _formKey = GlobalKey<FormState>();
+  static const _vinKey = 'vehicleSerialNumber';
+  static const _vehicleFieldKeys = {
+    InsuranceVehicleField.vin: _vinKey,
+    InsuranceVehicleField.plate: 'vehicleRegistration',
+    InsuranceVehicleField.make: 'vehicleMake',
+    InsuranceVehicleField.type: 'vehicleModelOrType',
+  };
+  static const _fieldKeys = <String>[
+    'contractNumber',
+    'attestationNumber',
+    'companyName',
+    'companyCode',
+    'insuredFullName',
+    'insuredAddress',
+    'contractType',
+    'usage',
+    'startDate',
+    'endDate',
+    'vehicleMake',
+    'vehicleModelOrType',
+    _vinKey,
+    'vehicleRegistration',
+    'fiscalPower',
+    'engineCapacity',
+    'intermediaryNumber',
+    'classNumber',
+    'issueDate',
+    'issueTime',
+    'issuePlace',
+    'agency',
+    'remarks',
+    'assistanceName',
+    'assistancePhone',
+    'assistanceWhatsapp',
+  ];
 
-  late final TextEditingController _insuranceNumberController;
-  late final TextEditingController _companyController;
-  late final TextEditingController _policyHolderController;
-  late final TextEditingController _policyTypeController;
-  late final TextEditingController _validFromController;
-  late final TextEditingController _validToController;
+  final _formKey = GlobalKey<FormState>();
+  final Map<String, TextEditingController> _controllers = {};
+  final _imageValues = <String, String>{};
+  final _initialValues = <String, String>{};
+  final _retained = <String>{};
+  bool _saving = false;
 
   @override
   void initState() {
     super.initState();
-    final data = ref.read(appSessionProvider).activeScan?.extractedData;
-    _insuranceNumberController = TextEditingController(
-      text: data?['insuranceNumber'] as String? ?? '',
-    );
-    _companyController = TextEditingController(
-      text: data?['companyName'] as String? ?? '',
-    );
-    _policyHolderController = TextEditingController(
-      text: data?['policyHolderName'] as String? ?? '',
-    );
-    _policyTypeController = TextEditingController(
-      text: data?['policyType'] as String? ?? '',
-    );
-    _validFromController = TextEditingController(
-      text: data?['validFrom'] as String? ?? '',
-    );
-    _validToController = TextEditingController(
-      text: data?['validTo'] as String? ?? '',
-    );
+    final session = ref.read(appSessionProvider);
+    final scan = session.activeScan;
+    final data = _isCurrentCompletedInsuranceScan(scan)
+        ? scan!.extractedData
+        : null;
+    final existing = switch (InsuranceScanOrigin.fromRouteExtra(
+      widget.origin,
+    )) {
+      InsuranceScanOrigin.profile => session.mainInsuranceProfile?.toJson(),
+      InsuranceScanOrigin.constatPartyA =>
+        session.activeConstat?.partyAInsuranceSnapshot ??
+            session.activeConstat?.insuranceSnapshot,
+      InsuranceScanOrigin.constatPartyB =>
+        session.activeConstat?.partyBTargetInsuranceSnapshot ??
+            session.activeConstat?.partyBInsuranceSnapshot,
+      _ => null,
+    };
+    for (final key in _fieldKeys) {
+      final fromImage = key == 'insuredAddress'
+          ? ''
+          : InsuranceOcrAdapter.uiText(data?[key]);
+      final saved = existing?[key];
+      final retained = _vehicleFieldKeys.containsValue(key)
+          ? ''
+          : InsuranceOcrAdapter.uiText(
+              widget.existingFields?[key] ??
+                  (_visibleInsuranceFieldKeys.contains(key) ||
+                          key == 'insuredAddress'
+                      ? saved
+                      : null),
+            );
+      _imageValues[key] = fromImage;
+      final useExisting = fromImage.isEmpty && retained.isNotEmpty;
+      if (useExisting) _retained.add(key);
+      _initialValues[key] = useExisting ? retained : fromImage;
+      _controllers[key] = TextEditingController(text: _initialValues[key]);
+    }
+    InsuranceOcrAdapter.traceLocalPresence('form', {
+      for (final entry in _controllers.entries) entry.key: entry.value.text,
+    });
+    final comparison = _compareVehicle(session);
+    InsuranceOcrAdapter.traceLocalComparison(comparison);
   }
 
   @override
   void dispose() {
-    _insuranceNumberController.dispose();
-    _companyController.dispose();
-    _policyHolderController.dispose();
-    _policyTypeController.dispose();
-    _validFromController.dispose();
-    _validToController.dispose();
+    for (final controller in _controllers.values) {
+      controller.dispose();
+    }
     super.dispose();
   }
 
-  // ---------------------------------------------------------------------------
-  // Confidence helpers
-  // ---------------------------------------------------------------------------
-
-  double _score(Map<String, dynamic>? d) {
-    final v = d?['qualityScore'];
-    if (v is double) return v;
-    if (v is int) return v.toDouble();
-    return 0.0;
+  bool _isCurrentCompletedInsuranceScan(DocumentScan? scan) {
+    return scan?.scanType == DocumentScanType.insurance &&
+        scan?.status == DocumentScanStatus.completed;
   }
 
-  String _level(Map<String, dynamic>? d) =>
-      d?['confidenceLevel'] as String? ?? 'weak';
-
-  Color _color(String level, BuildContext ctx) => switch (level) {
-    'good' => Colors.green,
-    'medium' => Colors.orange,
-    _ => Theme.of(ctx).colorScheme.error,
+  Map<String, String> get _reviewedFields => {
+    for (final entry in _controllers.entries) entry.key: entry.value.text,
+    _vinKey: normalizeInsuranceVin(_controllers[_vinKey]!.text) ?? '',
   };
 
-  String _levelLabel(String level) => switch (level) {
-    'good' => 'Good',
-    'medium' => 'Medium',
-    _ => 'Weak',
-  };
+  InsuranceVehicleComparison _compareVehicle(AppSessionState session) {
+    final draft = session.activeConstat;
+    final (snapshot, official) = switch (InsuranceScanOrigin.fromRouteExtra(
+      widget.origin,
+    )) {
+      InsuranceScanOrigin.constatPartyA => (
+        draft?.vehicleSnapshot,
+        draft?.officialForm.partyA,
+      ),
+      InsuranceScanOrigin.constatPartyB => (
+        draft?.partyBVehicleSnapshot,
+        draft?.officialForm.partyB,
+      ),
+      _ => (null, null),
+    };
+    return InsuranceVehicleComparison(
+      insurance: {
+        for (final entry in _vehicleFieldKeys.entries)
+          entry.key: _controllers[entry.value]!.text,
+      },
+      registration: {
+        InsuranceVehicleField.vin: InsuranceOcrAdapter.normalized(
+          snapshot?['vin'],
+        ),
+        InsuranceVehicleField.plate:
+            InsuranceOcrAdapter.normalized(snapshot?['plateNumber']) ??
+            official?.plateNumber,
+        InsuranceVehicleField.make:
+            InsuranceOcrAdapter.normalized(snapshot?['brand']) ??
+            official?.brand,
+        InsuranceVehicleField.type: official?.vehicleTypeOrModel,
+      },
+    );
+  }
 
-  IconData _levelIcon(String level) => switch (level) {
-    'good' => Icons.check_circle_outline,
-    'medium' => Icons.info_outline,
-    _ => Icons.warning_amber_outlined,
-  };
+  Future<void> _confirm() async {
+    if (!_formKey.currentState!.validate() || _saving) return;
+    final notifier = ref.read(appSessionProvider.notifier);
+    final session = ref.read(appSessionProvider);
+    final scan = session.activeScan;
+    if (!_isCurrentCompletedInsuranceScan(scan)) {
+      _showError('Le résultat OCR actuel n’est plus disponible.');
+      return;
+    }
 
-  // ---------------------------------------------------------------------------
-  // Save confirmed data into insurance profile
-  // ---------------------------------------------------------------------------
+    final origin = InsuranceScanOrigin.fromRouteExtra(widget.origin);
+    if (origin == null) {
+      _showError('Destination de confirmation d’assurance invalide.');
+      return;
+    }
 
-  void _confirm() {
-    if (!_formKey.currentState!.validate()) return;
+    final comparison = _compareVehicle(session);
+    if (comparison.hasConflict) {
+      final verified = await showDialog<bool>(
+        context: context,
+        animationStyle: AppMotion.overlay(context),
+        builder: (context) => AlertDialog(
+          title: const Text(_vinMismatchMessage),
+          content: Text(
+            'Vérifiez les champs signalés sur les deux documents.\n\n${[for (final entry in comparison.fields.entries)
+              if (entry.value == InsuranceFieldAgreement.different) entry.key.label].join(', ')}',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context, false),
+              child: const Text('Revenir vérifier'),
+            ),
+            TextButton(
+              onPressed: () => Navigator.pop(context, true),
+              child: const Text('Confirmer après vérification'),
+            ),
+          ],
+        ),
+      );
+      if (!mounted || verified != true) return;
+    }
 
-    ref.read(appSessionProvider.notifier).saveConstatInsuranceDraft(
-      insuranceNumber: _insuranceNumberController.text.trim(),
-      companyName: _companyController.text.trim(),
-      policyHolderName: _policyHolderController.text.trim(),
-      policyType: _policyTypeController.text.trim(),
+    final now = DateTime.now();
+    final userId = session.currentUser.id;
+    final existing = origin == InsuranceScanOrigin.profile
+        ? session.mainInsuranceProfile
+        : null;
+    InsuranceOcrAdapter.traceLocalPresence('reviewed', _reviewedFields);
+    final confirmed = InsuranceConfirmationMapper.fromReviewedFields(
+      fields: _reviewedFields,
+      id:
+          existing?.id ??
+          'insurance_${origin.name}_${session.activeConstat?.id ?? userId}',
+      userId: userId,
+      now: now,
+      existing: existing,
+      documentScanId: scan!.id,
     );
 
-    // Return to insurance info form in the constat flow
-    context.go(RouteNames.insuranceInfoPath);
+    setState(() => _saving = true);
+    try {
+      switch (origin) {
+        case InsuranceScanOrigin.profile:
+          await notifier.saveConfirmedInsuranceProfile(confirmed);
+          notifier.clearTemporaryInsuranceScan();
+          if (!mounted) return;
+          context.go(RouteNames.insuranceProfilePath);
+        case InsuranceScanOrigin.constatPartyA:
+          await notifier.saveConfirmedConstatPartyAInsurance(confirmed);
+          notifier.clearTemporaryInsuranceScan();
+          if (!mounted) return;
+          context.pop(confirmed);
+        case InsuranceScanOrigin.constatPartyB:
+          await notifier.saveConfirmedConstatPartyBInsurance(confirmed);
+          notifier.clearTemporaryInsuranceScan();
+          if (!mounted) return;
+          context.pop(confirmed);
+      }
+    } catch (_) {
+      if (mounted) {
+        setState(() => _saving = false);
+        _showError('Impossible d’enregistrer les informations d’assurance.');
+      }
+    }
+  }
+
+  void _showError(String message) {
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text(message), backgroundColor: Colors.red),
+    );
+  }
+
+  Widget _input(
+    String key,
+    String label, {
+    String? hint,
+    int maxLines = 1,
+    TextInputType? keyboardType,
+    bool required = false,
+    String? Function(String?)? validator,
+    Map<String, double> fieldConfidence = const {},
+    Set<String> uncertain = const {},
+  }) {
+    final lowConfidence = insuranceFieldNeedsReview(
+      key,
+      _controllers[key]?.text ?? '',
+      fieldConfidence,
+    );
+    final input = AppTextInput(
+      label: label,
+      hint: hint,
+      controller: _controllers[key],
+      maxLines: maxLines,
+      keyboardType: keyboardType,
+      validator: required
+          ? (value) => value == null || value.trim().isEmpty
+                ? 'Ce champ est obligatoire'
+                : null
+          : validator,
+    );
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        if (lowConfidence) InsuranceLowConfidenceField(child: input) else input,
+        DocumentFieldOrigin(
+          extracted: _imageValues[key],
+          controller: _controllers[key]!,
+          initialValue: _initialValues[key]!,
+          retained: _retained.contains(key),
+          uncertain:
+              uncertain.contains(key) || (fieldConfidence[key] ?? 1) < 0.70,
+        ),
+      ],
+    );
+  }
+
+  Widget _spaced(List<Widget> children) {
+    return Column(
+      children: [
+        for (var index = 0; index < children.length; index++) ...[
+          children[index],
+          if (index != children.length - 1) const SizedBox(height: 12),
+        ],
+      ],
+    );
   }
 
   @override
   Widget build(BuildContext context) {
-    final data = ref.watch(appSessionProvider).activeScan?.extractedData;
-    final level = _level(data);
-    final score = _score(data);
-    final color = _color(level, context);
-    final isWeak = level == 'weak';
-    final isMedium = level == 'medium';
-    final pct = (score * 100).round();
+    final session = ref.watch(appSessionProvider);
+    final scan = session.activeScan;
+    final isCurrent = _isCurrentCompletedInsuranceScan(scan);
+    final warnings = isCurrent ? scan!.ocrWarnings : const <String>[];
+    final fieldConfidence = isCurrent
+        ? scan!.fieldConfidence
+        : const <String, double>{};
+    final uncertain = {
+      for (final warning in warnings)
+        if (warning.startsWith('invalid_date:') ||
+            warning.startsWith('missing_required:') ||
+            warning.startsWith('unverified_identifier:'))
+          warning.split(':').last
+        else if (warning == 'insurer_confused_with_intermediary')
+          'companyName',
+    };
+
+    final reviewWarnings = warnings.where((warning) {
+      if (!warning.startsWith('missing_required:')) {
+        return true;
+      }
+
+      final key = warning.split(':').last;
+
+      final optionalField =
+          (_fieldKeys.contains(key) && !_importantReviewKeys.contains(key)) ||
+          const {'vin', 'plateNumber', 'brand', 'vehicleType'}.contains(key);
+
+      return !optionalField;
+    }).toList();
+
+    final initialComparison = _compareVehicle(session);
+
+    final vehicleReviewFields = <InsuranceVehicleField>{
+      for (final entry in initialComparison.fields.entries)
+        if (entry.value == InsuranceFieldAgreement.different) entry.key,
+      if (_controllers[_vinKey]!.text.trim().isNotEmpty &&
+          normalizeInsuranceVin(_controllers[_vinKey]!.text) == null)
+        InsuranceVehicleField.vin,
+    };
 
     return AppPageScaffold(
-      title: 'Assurance OCR result',
-      subtitle: 'Review and correct before saving',
+      title: 'Vérification assurance',
+      subtitle: localVisionPilotEnabled
+          ? 'Vision locale. Comparez les valeurs proposées avec votre document avant de confirmer.'
+          : 'Relisez et corrigez les informations avant confirmation',
       body: Form(
         key: _formKey,
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            // Confidence banner
-            _ConfidenceBanner(
-              label: _levelLabel(level),
-              icon: _levelIcon(level),
-              color: color,
-              pct: pct,
-              score: score,
-              qualityLabel: data?['qualityLabel'] as String? ?? '',
-            ),
-            const SizedBox(height: 12),
-
-            if (isWeak) ...[
-              _WeakWarning(onRetake: () => context.pop()),
+            if (reviewWarnings.isNotEmpty) ...[
               const SizedBox(height: 12),
+              const InsuranceOcrWarningBanner(),
             ],
-
-            if (isMedium && !isWeak) ...[
-              _MediumHint(),
+            const SizedBox(height: 16),
+            SectionCard(
+              title: 'Informations principales',
+              child: _spaced([
+                _input(
+                  'contractNumber',
+                  'Numéro de contrat',
+                  required: true,
+                  fieldConfidence: fieldConfidence,
+                  uncertain: uncertain,
+                ),
+                _input(
+                  'companyName',
+                  'Compagnie d’assurance',
+                  required: true,
+                  fieldConfidence: fieldConfidence,
+                  uncertain: uncertain,
+                ),
+                _input(
+                  'insuredFullName',
+                  'Nom complet de l’assuré',
+                  required: true,
+                  fieldConfidence: fieldConfidence,
+                  uncertain: uncertain,
+                ),
+                _input(
+                  'startDate',
+                  'Début de validité',
+                  hint: 'JJ/MM/AAAA',
+                  required: true,
+                  fieldConfidence: fieldConfidence,
+                  uncertain: uncertain,
+                ),
+                _input(
+                  'endDate',
+                  'Fin de validité',
+                  hint: 'JJ/MM/AAAA',
+                  required: true,
+                  fieldConfidence: fieldConfidence,
+                  uncertain: uncertain,
+                ),
+              ]),
+            ),
+            if (vehicleReviewFields.isNotEmpty ||
+                initialComparison.hasConflict) ...[
+              const SizedBox(height: 16),
+              SectionCard(
+                title: 'Comparaison avec la carte grise',
+                child: _spaced([
+                  for (final entry in _vehicleFieldKeys.entries)
+                    if (vehicleReviewFields.contains(entry.key))
+                      _input(
+                        entry.value,
+                        '${entry.key.label} de l’assurance',
+                        validator: entry.key == InsuranceVehicleField.vin
+                            ? (value) =>
+                                  value != null &&
+                                      value.trim().isNotEmpty &&
+                                      normalizeInsuranceVin(value) == null
+                                  ? 'Saisissez un VIN valide de 17 caractères'
+                                  : null
+                            : null,
+                        fieldConfidence: fieldConfidence,
+                      ),
+                  AnimatedBuilder(
+                    animation: Listenable.merge([
+                      for (final key in _vehicleFieldKeys.values)
+                        _controllers[key]!,
+                    ]),
+                    builder: (context, _) {
+                      final comparison = _compareVehicle(session);
+                      final method = comparison.method;
+                      final message = comparison.hasConflict
+                          ? '$_vinMismatchMessage. Vérifiez les deux documents.'
+                          : switch (method) {
+                              InsuranceVehicleField.vin =>
+                                'Concordance par VIN',
+                              InsuranceVehicleField.plate =>
+                                'Concordance par immatriculation',
+                              _ => 'Vérification automatique impossible',
+                            };
+                      return Semantics(
+                        liveRegion: true,
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            Text(
+                              message,
+                              style: TextStyle(
+                                fontWeight: FontWeight.w600,
+                                color: comparison.hasConflict
+                                    ? Theme.of(context).colorScheme.error
+                                    : null,
+                              ),
+                            ),
+                            if (comparison.hasConflict && method != null)
+                              Text('Méthode de comparaison : ${method.label}'),
+                            const SizedBox(height: 8),
+                            for (final entry in comparison.fields.entries)
+                              if (entry.value ==
+                                  InsuranceFieldAgreement.different)
+                                Text('${entry.key.label} - incoherence'),
+                            const SizedBox(height: 8),
+                            const Text(
+                              'Ce contrôle compare les deux documents. L’authenticité du contrat reste à vérifier auprès de l’assureur.',
+                            ),
+                          ],
+                        ),
+                      );
+                    },
+                  ),
+                ]),
+              ),
+            ] else ...[
               const SizedBox(height: 12),
+              const Text('Contrat non vérifié auprès de l’assureur.'),
             ],
-
-            const SectionCard(
-              title: 'Extracted fields',
-              subtitle: 'Correct anything that looks wrong',
-              child: SizedBox.shrink(),
-            ),
-            const SizedBox(height: 8),
-
-            AppTextInput(
-              label: 'Insurance / policy number',
-              controller: _insuranceNumberController,
-              validator: (v) =>
-                  (v == null || v.trim().isEmpty)
-                  ? 'Insurance number is required'
-                  : null,
-            ),
-            const SizedBox(height: 12),
-
-            AppTextInput(
-              label: 'Insurance company',
-              controller: _companyController,
-              validator: (v) =>
-                  (v == null || v.trim().isEmpty)
-                  ? 'Company name is required'
-                  : null,
-            ),
-            const SizedBox(height: 12),
-
-            AppTextInput(
-              label: 'Policy holder name',
-              controller: _policyHolderController,
-            ),
-            const SizedBox(height: 12),
-
-            AppTextInput(
-              label: 'Usage / policy type',
-              controller: _policyTypeController,
-              hint: 'e.g. Tous déplacements',
-            ),
-            const SizedBox(height: 12),
-
-            Row(
-              children: [
-                Expanded(
-                  child: AppTextInput(
-                    label: 'Valid from',
-                    controller: _validFromController,
-                    hint: 'DD/MM/YYYY',
-                  ),
-                ),
-                const SizedBox(width: 12),
-                Expanded(
-                  child: AppTextInput(
-                    label: 'Valid to',
-                    controller: _validToController,
-                    hint: 'DD/MM/YYYY',
-                  ),
-                ),
-              ],
-            ),
             const SizedBox(height: 20),
-
             AppButton(
-              label: 'Confirm and use in insurance form',
+              label: _saving ? 'Enregistrement…' : 'Confirmer les informations',
               icon: Icons.check_circle_outline,
-              onPressed: _confirm,
+              onPressed: _saving ? null : _confirm,
             ),
             const SizedBox(height: 12),
-
             AppButton(
-              label: 'Retake photo',
+              label: 'Reprendre la photo',
               variant: AppButtonVariant.secondary,
               icon: Icons.camera_alt_outlined,
-              onPressed: () => context.pop(),
+              onPressed: _saving ? null : () => context.pop(),
             ),
-
-            // Debug panel — only visible in kDebugMode builds
-            OcrDebugPanel(extractedData: data),
           ],
         ),
       ),
@@ -239,157 +539,104 @@ class _AssuranceResultScreenState extends ConsumerState<AssuranceResultScreen> {
   }
 }
 
-// ---------------------------------------------------------------------------
-// Local sub-widgets
-// ---------------------------------------------------------------------------
+class InsuranceOcrWarningBanner extends StatelessWidget {
+  const InsuranceOcrWarningBanner({super.key});
 
-class _ConfidenceBanner extends StatelessWidget {
-  const _ConfidenceBanner({
-    required this.label,
-    required this.icon,
-    required this.color,
-    required this.pct,
-    required this.score,
-    required this.qualityLabel,
-  });
-
-  final String label;
-  final IconData icon;
-  final Color color;
-  final int pct;
-  final double score;
-  final String qualityLabel;
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      padding: const EdgeInsets.all(14),
-      decoration: BoxDecoration(
-        color: color.withValues(alpha: 0.08),
-        border: Border.all(color: color.withValues(alpha: 0.35)),
-        borderRadius: BorderRadius.circular(14),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            children: [
-              Icon(icon, color: color, size: 20),
-              const SizedBox(width: 8),
-              Text(
-                'OCR confidence: $label ($pct%)',
-                style: TextStyle(
-                  fontWeight: FontWeight.w700,
-                  color: color,
-                  fontSize: 14,
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 8),
-          ClipRRect(
-            borderRadius: BorderRadius.circular(4),
-            child: LinearProgressIndicator(
-              value: score,
-              minHeight: 6,
-              backgroundColor: color.withValues(alpha: 0.15),
-              valueColor: AlwaysStoppedAnimation<Color>(color),
-            ),
-          ),
-          if (qualityLabel.isNotEmpty) ...[
-            const SizedBox(height: 6),
-            Text(
-              qualityLabel,
-              style: TextStyle(
-                fontSize: 12,
-                color: color.withValues(alpha: 0.85),
-              ),
-            ),
-          ],
-        ],
-      ),
-    );
-  }
-}
-
-class _WeakWarning extends StatelessWidget {
-  const _WeakWarning({required this.onRetake});
-  final VoidCallback onRetake;
-
-  @override
-  Widget build(BuildContext context) {
-    final errorColor = Theme.of(context).colorScheme.error;
-    return Container(
-      padding: const EdgeInsets.all(14),
-      decoration: BoxDecoration(
-        color: errorColor.withValues(alpha: 0.07),
-        border: Border.all(color: errorColor.withValues(alpha: 0.4)),
-        borderRadius: BorderRadius.circular(12),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            children: [
-              Icon(Icons.warning_amber_rounded, color: errorColor, size: 20),
-              const SizedBox(width: 8),
-              Text(
-                'Low OCR confidence',
-                style: TextStyle(
-                  fontWeight: FontWeight.w700,
-                  color: errorColor,
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 6),
-          Text(
-            'Very few fields were detected. Please:\n'
-            '• Retake the photo in better lighting\n'
-            '• Keep the document flat and avoid reflections\n'
-            '• Or fill in the fields manually below',
-            style: TextStyle(
-              fontSize: 13,
-              color: errorColor.withValues(alpha: 0.85),
-            ),
-          ),
-          const SizedBox(height: 10),
-          SizedBox(
-            width: double.infinity,
-            child: OutlinedButton.icon(
-              onPressed: onRetake,
-              icon: const Icon(Icons.camera_alt_outlined, size: 18),
-              label: const Text('Retake photo'),
-              style: OutlinedButton.styleFrom(
-                foregroundColor: errorColor,
-                side: BorderSide(color: errorColor.withValues(alpha: 0.5)),
-              ),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-class _MediumHint extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Container(
       padding: const EdgeInsets.all(12),
       decoration: BoxDecoration(
         color: Colors.orange.shade50,
-        border: Border.all(color: Colors.orange.shade200),
+        border: Border.all(color: Colors.orange.shade300),
         borderRadius: BorderRadius.circular(12),
       ),
       child: Row(
         children: [
-          Icon(Icons.info_outline, color: Colors.orange.shade700, size: 20),
+          Icon(Icons.warning_amber_rounded, color: Colors.orange.shade800),
+          const SizedBox(width: 8),
+          const Expanded(
+            child: Text('Certaines informations nécessitent une vérification.'),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class InsuranceLowConfidenceField extends StatelessWidget {
+  const InsuranceLowConfidenceField({super.key, required this.child});
+
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.all(8),
+      decoration: BoxDecoration(
+        border: Border.all(color: Colors.orange.shade400),
+        borderRadius: BorderRadius.circular(12),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          child,
+          const SizedBox(height: 4),
+          Text(
+            'À vérifier',
+            style: TextStyle(
+              color: Colors.orange.shade800,
+              fontSize: 12,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class InsuranceOcrConfidenceBanner extends StatelessWidget {
+  const InsuranceOcrConfidenceBanner({
+    super.key,
+    required this.confidence,
+    this.needsFieldReview = false,
+  });
+
+  final double confidence;
+  final bool needsFieldReview;
+
+  @override
+  Widget build(BuildContext context) {
+    final label = confidence >= 0.70
+        ? 'bonne'
+        : confidence >= 0.40
+        ? 'moyenne'
+        : 'faible';
+    final color = needsFieldReview
+        ? Colors.orange
+        : confidence >= 0.70
+        ? Colors.green
+        : confidence >= 0.40
+        ? Colors.orange
+        : Theme.of(context).colorScheme.error;
+    return Container(
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: color.withValues(alpha: 0.08),
+        border: Border.all(color: color.withValues(alpha: 0.35)),
+        borderRadius: BorderRadius.circular(12),
+      ),
+      child: Row(
+        children: [
+          Icon(Icons.fact_check_outlined, color: color),
           const SizedBox(width: 8),
           Expanded(
             child: Text(
-              'Some fields may be incorrect. Review carefully before confirming.',
-              style: TextStyle(color: Colors.orange.shade800, fontSize: 13),
+              needsFieldReview
+                  ? 'Vérification requise — contrôlez les champs signalés.'
+                  : 'Confiance OCR $label — vérifiez toujours les valeurs.',
+              style: TextStyle(color: color, fontWeight: FontWeight.w600),
             ),
           ),
         ],

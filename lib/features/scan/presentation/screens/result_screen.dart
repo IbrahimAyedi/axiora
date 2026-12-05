@@ -3,6 +3,9 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
 import '../../../../app/router/route_names.dart';
+import '../../../../app/theme/app_colors.dart';
+import '../../../../app/theme/app_tokens.dart';
+import '../../../../core/widgets/axiora_page_header.dart';
 import '../../../../core/providers/app_session_provider.dart';
 import '../../../../core/storage/cache_keys.dart';
 import '../../../../core/storage/local_storage_service.dart';
@@ -29,10 +32,10 @@ class ResultScreen extends ConsumerWidget {
             children: [
               Icon(Icons.check_circle_outline, color: Colors.white, size: 18),
               SizedBox(width: 10),
-              Text('Result saved locally'),
+              Text('Résultat enregistré sur cet appareil'),
             ],
           ),
-          backgroundColor: const Color(0xFF124170),
+          backgroundColor: AppColors.deepBlue,
           behavior: SnackBarBehavior.floating,
           shape: RoundedRectangleBorder(
             borderRadius: BorderRadius.circular(14),
@@ -45,7 +48,6 @@ class ResultScreen extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final theme = Theme.of(context);
     final session = ref.watch(appSessionProvider);
     final scan = session.activeScan;
     final vehicle = session.mainVehicleProfile;
@@ -67,44 +69,19 @@ class ResultScreen extends ConsumerWidget {
         'No OCR text available';
 
     return AppPageScaffold(
-      title: 'Inspection result',
-      subtitle: 'Scan complete',
+      title: 'Résultat de la capture',
       body: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
-            decoration: BoxDecoration(
-              color: const Color(0xFFEAF7EF),
-              borderRadius: BorderRadius.circular(18),
-              border: Border.all(color: const Color(0xFFA5D6B0)),
-            ),
-            child: Row(
-              children: [
-                const Icon(
-                  Icons.check_circle_outline,
-                  color: Color(0xFF2E7D32),
-                  size: 22,
-                ),
-                const SizedBox(width: 12),
-                Expanded(
-                  child: Text(
-                    'Scan processed successfully - review the results below.',
-                    style: theme.textTheme.bodyMedium?.copyWith(
-                      color: const Color(0xFF2E7D32),
-                    ),
-                  ),
-                ),
-              ],
-            ),
+          const AxioraPageHeader(
+            title: 'Capture analysée',
+            icon: Icons.check_circle_outline,
+            subtitle: 'Relisez le texte et les informations extraites.',
           ),
-          const SizedBox(height: 14),
+          const SizedBox(height: AppSpacing.md),
           OcrResultCard(text: ocrText),
           const SizedBox(height: 10),
-          ImageQualityBanner(
-            label: qualityLabel,
-            score: qualityScore,
-          ),
+          ImageQualityBanner(label: qualityLabel, score: qualityScore),
           const SizedBox(height: 10),
           ResultSummaryCard(summary: summary),
           const SizedBox(height: 16),

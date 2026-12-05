@@ -1,12 +1,16 @@
+import '../../../../core/services/local_backend.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
-import '../../../../../app/router/route_names.dart';
-import '../../../../../app/theme/app_colors.dart';
-import '../../../../../core/providers/app_session_provider.dart';
-import '../../../../../core/widgets/app_button.dart';
-import '../../../../../core/widgets/app_page_scaffold.dart';
+import '../../../../app/router/route_names.dart';
+import '../../../../app/theme/app_tokens.dart';
+import '../../../../core/providers/app_session_provider.dart';
+import '../../../../core/services/constat_recovery_service.dart';
+import '../../../../core/widgets/app_button.dart';
+import '../../../../core/widgets/app_page_scaffold.dart';
+import '../../../../core/widgets/axiora_page_header.dart';
+import '../../../../core/widgets/section_card.dart';
 
 // Reusable intro wrapper for constat flow entry points.
 class ConstatFlowScreen extends ConsumerWidget {
@@ -23,6 +27,7 @@ class ConstatFlowScreen extends ConsumerWidget {
     this.secondaryRoute,
     this.showBackButton = true,
     this.iconColor,
+    this.currentStep,
   });
 
   final String title;
@@ -36,6 +41,7 @@ class ConstatFlowScreen extends ConsumerWidget {
   final String? secondaryLabel;
   final String? secondaryRoute;
   final bool showBackButton;
+  final int? currentStep;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -43,156 +49,44 @@ class ConstatFlowScreen extends ConsumerWidget {
       title: title,
       subtitle: subtitle,
       showBackButton: showBackButton,
+      currentStep: currentStep,
+      totalSteps: currentStep == null ? null : 9,
       body: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          // ── Hero card ─────────────────────────────────────────────────────
-          Container(
-            padding: const EdgeInsets.all(22),
-            decoration: BoxDecoration(
-              gradient: const LinearGradient(
-                colors: [Color(0xFF1769AA), Color(0xFF0B2D4D)],
-                begin: Alignment.topLeft,
-                end: Alignment.bottomRight,
-              ),
-              borderRadius: BorderRadius.circular(22),
-              boxShadow: [
-                BoxShadow(
-                  color: const Color(0xFF0B2D4D).withValues(alpha: 0.18),
-                  blurRadius: 18,
-                  offset: const Offset(0, 6),
-                ),
-              ],
-            ),
+          AxioraPageHeader(title: title, icon: icon, subtitle: description),
+          const SizedBox(height: AppSpacing.md),
+          SectionCard(
+            title: 'Ce que vous allez faire',
+            icon: Icons.checklist_rounded,
+            iconColor: iconColor,
             child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Container(
-                  width: 48,
-                  height: 48,
-                  decoration: BoxDecoration(
-                    color: Colors.white.withValues(alpha: 0.18),
-                    borderRadius: BorderRadius.circular(14),
-                  ),
-                  alignment: Alignment.center,
-                  child: Icon(icon, size: 26, color: Colors.white),
-                ),
-                const SizedBox(height: 16),
-                Text(
-                  title,
-                  style: const TextStyle(
-                    fontFamily: 'Inter',
-                    fontSize: 20,
-                    fontWeight: FontWeight.w700,
-                    color: Colors.white,
-                    letterSpacing: -0.2,
-                  ),
-                ),
-                const SizedBox(height: 8),
-                Text(
-                  description,
-                  style: TextStyle(
-                    fontFamily: 'Inter',
-                    fontSize: 13,
-                    color: Colors.white.withValues(alpha: 0.82),
-                    height: 1.55,
-                  ),
-                ),
-              ],
-            ),
-          ),
-          const SizedBox(height: 16),
-
-          // ── Checklist card ────────────────────────────────────────────────
-          Container(
-            padding: const EdgeInsets.all(20),
-            decoration: BoxDecoration(
-              color: Colors.white,
-              borderRadius: BorderRadius.circular(20),
-              boxShadow: [
-                BoxShadow(
-                  color: AppColors.primary.withValues(alpha: 0.07),
-                  blurRadius: 14,
-                  offset: const Offset(0, 4),
-                ),
-              ],
-            ),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Row(
-                  children: [
-                    Container(
-                      width: 30,
-                      height: 30,
-                      decoration: const BoxDecoration(
-                        color: AppColors.primaryLight,
-                        borderRadius: BorderRadius.all(Radius.circular(8)),
-                      ),
-                      alignment: Alignment.center,
-                      child: const Icon(
-                        Icons.checklist_rounded,
-                        size: 16,
-                        color: AppColors.trustBlue,
-                      ),
-                    ),
-                    const SizedBox(width: 10),
-                    const Text(
-                      'Ce que vous allez faire',
-                      style: TextStyle(
-                        fontFamily: 'Inter',
-                        fontSize: 14,
-                        fontWeight: FontWeight.w700,
-                        color: AppColors.primary,
-                      ),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 14),
-                const Divider(height: 1),
-                const SizedBox(height: 14),
-                ...checklist.map(
-                  (item) => Padding(
-                    padding: const EdgeInsets.only(bottom: 10),
+                for (final item in checklist)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: AppSpacing.xs),
                     child: Row(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        const Padding(
-                          padding: EdgeInsets.only(top: 2),
-                          child: Icon(
-                            Icons.check_circle_rounded,
-                            size: 16,
-                            color: AppColors.success,
-                          ),
+                        Icon(
+                          Icons.check_circle_outline,
+                          color: Theme.of(context).colorScheme.primary,
+                          size: 18,
                         ),
-                        const SizedBox(width: 10),
-                        Expanded(
-                          child: Text(
-                            item,
-                            style: const TextStyle(
-                              fontFamily: 'Inter',
-                              fontSize: 13,
-                              color: AppColors.textPrimary,
-                              height: 1.5,
-                            ),
-                          ),
-                        ),
+                        const SizedBox(width: AppSpacing.xs),
+                        Expanded(child: Text(item)),
                       ],
                     ),
                   ),
-                ),
               ],
             ),
           ),
-          const SizedBox(height: 20),
+          const SizedBox(height: AppSpacing.md),
 
           // ── Primary action ────────────────────────────────────────────────
           AppButton(
             label: primaryLabel,
-            onPressed: () {
-              _applyConstatStep(ref, primaryRoute);
-              context.push(primaryRoute);
-            },
+            onPressed: () => _onPrimaryPressed(context, ref),
           ),
 
           if (secondaryLabel != null && secondaryRoute != null) ...[
@@ -207,14 +101,102 @@ class ConstatFlowScreen extends ConsumerWidget {
       ),
     );
   }
+
+  // ken user bech ybda constat nouveau (accidentInfoPath) w fama brouillon
+  // mkhazen localement, na3rdou dialogue bech y5tar y-reprendih wala ybda nouveau.
+  Future<void> _onPrimaryPressed(BuildContext context, WidgetRef ref) async {
+    final notifier = ref.read(appSessionProvider.notifier);
+    final recovery = ref.read(appSessionProvider).recovery.status;
+
+    if (primaryRoute == RouteNames.accidentInfoPath &&
+        recovery != ConstatRecoveryStatus.none &&
+        recovery != ConstatRecoveryStatus.editableDraft &&
+        recovery != ConstatRecoveryStatus.failedSubmission &&
+        recovery != ConstatRecoveryStatus.recoveredSubmitted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            'La récupération locale doit être vérifiée depuis l’accueil avant de créer un nouveau constat.',
+          ),
+        ),
+      );
+      return;
+    }
+
+    if (primaryRoute == RouteNames.accidentInfoPath &&
+        notifier.hasResumableLocalDraft()) {
+      final activeId = ref.read(appSessionProvider).activeConstat?.id;
+      final resume = await showDialog<bool>(
+        context: context,
+        animationStyle: AppMotion.overlay(context),
+        builder: (dialogContext) => AlertDialog(
+          title: const Text('Brouillon trouvé'),
+          content: Text(
+            LocalBackendConfig.enabled
+                ? 'Reprenez le brouillon ou supprimez-le définitivement pour en créer un nouveau.'
+                : 'Un brouillon de constat est en cours. Voulez-vous le reprendre ?',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(dialogContext).pop(false),
+              child: Text(
+                LocalBackendConfig.enabled
+                    ? 'Supprimer le brouillon'
+                    : 'Nouveau',
+              ),
+            ),
+            TextButton(
+              onPressed: () => Navigator.of(dialogContext).pop(true),
+              child: const Text('Reprendre'),
+            ),
+          ],
+        ),
+      );
+
+      if (!context.mounted || resume == null) return;
+
+      if (resume == true) {
+        notifier.restoreLocalDraft();
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Brouillon restauré avec succès.')),
+        );
+        context.push(primaryRoute);
+        return;
+      }
+
+      final discardResult = await notifier.discardActiveDraft(
+        expectedId: activeId,
+      );
+      if (!context.mounted) return;
+      if (discardResult != DraftDiscardResult.success &&
+          discardResult != DraftDiscardResult.nothingToDiscard) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text(
+              'Le brouillon n’a pas pu être supprimé en toute sécurité. Vos données sont conservées.',
+            ),
+          ),
+        );
+        return;
+      }
+    }
+
+    await _applyConstatStep(ref, primaryRoute);
+    if (!context.mounted) return;
+    if (LocalBackendConfig.enabled &&
+        ref.read(appSessionProvider).activeConstat == null) {
+      return;
+    }
+    context.push(primaryRoute);
+  }
 }
 
-void _applyConstatStep(WidgetRef ref, String route) {
+Future<void> _applyConstatStep(WidgetRef ref, String route) async {
   final notifier = ref.read(appSessionProvider.notifier);
 
   switch (route) {
     case RouteNames.accidentInfoPath:
-      notifier.startDraftConstat();
+      await notifier.startDraftConstat();
       break;
     case RouteNames.driverInfoPath:
       notifier.updateAccidentStep();
@@ -222,8 +204,13 @@ void _applyConstatStep(WidgetRef ref, String route) {
     case RouteNames.vehicleInfoPath:
       notifier.updateDriverStep();
       break;
-    case RouteNames.photosDamagePath:
+    case RouteNames.insuranceInfoPath:
+      // Apply vehicle snapshot to the draft before entering the insurance step.
       notifier.updateVehicleStep();
+      break;
+    case RouteNames.photosDamagePath:
+      // Insurance data is saved directly by InsuranceInfoScreen via
+      // saveConstatInsuranceDraft() — no additional step action needed here.
       break;
     case RouteNames.constatReviewPath:
       notifier.updateDamageStep();
@@ -244,8 +231,10 @@ String? previousConstatRoute(String route) {
       return RouteNames.accidentInfoPath;
     case RouteNames.vehicleInfoPath:
       return RouteNames.driverInfoPath;
-    case RouteNames.photosDamagePath:
+    case RouteNames.insuranceInfoPath:
       return RouteNames.vehicleInfoPath;
+    case RouteNames.photosDamagePath:
+      return RouteNames.insuranceInfoPath;
     case RouteNames.constatReviewPath:
       return RouteNames.photosDamagePath;
     case RouteNames.constatSignaturePath:

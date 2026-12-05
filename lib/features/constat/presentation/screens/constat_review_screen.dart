@@ -5,9 +5,12 @@ import 'package:go_router/go_router.dart';
 import '../../../../app/router/route_names.dart';
 import '../../../../core/models/constat.dart';
 import '../../../../core/models/document_scan.dart';
+import '../../../../core/models/official_constat_form.dart';
 import '../../../../core/providers/app_session_provider.dart';
+import '../../../../core/services/insurance_summary_mapper.dart';
 import '../../../../core/widgets/app_button.dart';
 import '../widgets/cost_estimation_summary.dart';
+import '../widgets/reconstruction/reconstruction_canvas.dart';
 import '../../../../core/widgets/app_page_scaffold.dart';
 import '../../../../core/widgets/section_card.dart';
 
@@ -23,6 +26,18 @@ class ConstatReviewScreen extends ConsumerWidget {
 
     // constat draft eli user yekhdem 3lih
     final constat = session.activeConstat;
+    final official = constat?.officialForm ?? const OfficialConstatForm();
+    final reconstructionError = official.reconstructionError;
+    void editReconstruction() {
+      final origin = GoRouterState.of(context).uri.queryParameters['origine'];
+      if (origin == 'reconstitution' && context.canPop()) {
+        context.pop();
+      } else {
+        context.push(
+          '${RouteNames.accidentReconstructionPath}?retour=verification',
+        );
+      }
+    }
 
     // profiles principaux mte3 current user
     final driver = session.mainDriverProfile;
@@ -36,11 +51,16 @@ class ConstatReviewScreen extends ConsumerWidget {
     }.length;
 
     // photo scans bech njibou cost estimation data
-    final photoScans = constat == null
-        ? const <DocumentScan>[]
-        : session.scans
-            .where((s) => constat.photoScanIds.contains(s.id))
-            .toList();
+    final scans = {
+      for (final raw in constat?.photoScansSnapshot ?? const [])
+        if (DocumentScan.tryFromJson(raw) case final DocumentScan scan)
+          scan.id: scan,
+      for (final scan in session.scans) scan.id: scan,
+    };
+    final photoScans = [
+      for (final id in constat?.photoScanIds ?? const <String>[])
+        if (scans[id] case final DocumentScan scan) scan,
+    ];
 
     final theme = Theme.of(context);
 
@@ -50,60 +70,17 @@ class ConstatReviewScreen extends ConsumerWidget {
     return AppPageScaffold(
       title: 'Vérification',
       subtitle: 'Vérification du brouillon',
-      currentStep: 7,
-      totalSteps: 8,
+      currentStep: 8,
+      totalSteps: 9,
       body: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          // hero card mte3 review step
-          Container(
-            padding: const EdgeInsets.all(24),
-            decoration: BoxDecoration(
-              gradient: isDark
-                  ? LinearGradient(
-                      colors: [
-                        theme.colorScheme.surface,
-                        theme.colorScheme.surface.withValues(alpha: 0.8),
-                      ],
-                      begin: Alignment.topLeft,
-                      end: Alignment.bottomRight,
-                    )
-                  : const LinearGradient(
-                      colors: [Color(0xFFFFF5EA), Color(0xFFFFFCF7)],
-                      begin: Alignment.topLeft,
-                      end: Alignment.bottomRight,
-                    ),
-              borderRadius: BorderRadius.circular(28),
-              border: Border.all(color: theme.dividerColor),
-            ),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                // icon mte3 review
-                Icon(
-                  Icons.fact_check_outlined,
-                  size: 40,
-                  color: isDark
-                      ? theme.colorScheme.primary
-                      : const Color(0xFF124170),
-                ),
-                const SizedBox(height: 20),
-
-                Text(
-                  'Vérification du brouillon',
-                  style: theme.textTheme.headlineSmall?.copyWith(
-                    color: theme.colorScheme.onSurface,
-                  ),
-                ),
-                const SizedBox(height: 10),
-
-                Text(
-                  'Vérifiez la déclaration assemblée avant de recueillir la confirmation et la signature des parties impliquées.',
-                  style: theme.textTheme.bodyMedium?.copyWith(
-                    color: theme.colorScheme.onSurface.withValues(alpha: 0.8),
-                  ),
-                ),
-              ],
+          SectionCard(
+            title: 'Vérification du brouillon',
+            icon: Icons.fact_check_outlined,
+            child: Text(
+              'Relisez le constat et les preuves avant de passer à la signature.',
+              style: theme.textTheme.bodyMedium,
             ),
           ),
           const SizedBox(height: 16),
@@ -111,6 +88,7 @@ class ConstatReviewScreen extends ConsumerWidget {
           // section mte3 accident info
           SectionCard(
             title: 'Informations accident',
+            icon: Icons.place_outlined,
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
@@ -119,12 +97,18 @@ class ConstatReviewScreen extends ConsumerWidget {
                   _formatDateTime(constat?.accidentDateTime),
                 ),
                 _ReviewRow('Lieu', constat?.accidentLocation ?? '--'),
-                _ReviewLongBlock('Description', constat?.accidentDescription ?? '--'),
+                _ReviewLongBlock(
+                  'Description',
+                  constat?.accidentDescription ?? '--',
+                ),
 
                 if (constat?.extractedEntities != null &&
                     constat!.extractedEntities!.isNotEmpty) ...[
                   const SizedBox(height: 12),
-                  Text('Détails détectés :', style: theme.textTheme.labelMedium),
+                  Text(
+                    'Détails détectés :',
+                    style: theme.textTheme.labelMedium,
+                  ),
                   const SizedBox(height: 8),
                   Wrap(
                     spacing: 8,
@@ -151,9 +135,184 @@ class ConstatReviewScreen extends ConsumerWidget {
           ),
           const SizedBox(height: 16),
 
+          SectionCard(
+            title: 'Constat officiel - accident',
+            icon: Icons.fact_check_outlined,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                _ReviewRow('Blessés', official.hasInjuries ? 'Oui' : 'Non'),
+                _ReviewRow(
+                  'Autres dégâts matériels',
+                  official.hasOtherMaterialDamage ? 'Oui' : 'Non',
+                ),
+                _ReviewRow('Témoins', official.witnesses.length.toString()),
+              ],
+            ),
+          ),
+          const SizedBox(height: 16),
+          _OfficialPartyReview(letter: 'A', party: official.partyA),
+          const SizedBox(height: 16),
+          _OfficialPartyReview(letter: 'B', party: official.partyB),
+          const SizedBox(height: 16),
+          SectionCard(
+            title: 'Reconstitution de l’accident',
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                if (official.sketch.isNotEmpty)
+                  ReconstructionPreview(form: official),
+                if (reconstructionError != null) ...[
+                  const SizedBox(height: 8),
+                  Text(reconstructionError),
+                ],
+                const SizedBox(height: 8),
+                AppButton(
+                  label: 'Modifier la reconstitution',
+                  icon: Icons.edit_outlined,
+                  variant: AppButtonVariant.secondary,
+                  onPressed: constat == null ? null : editReconstruction,
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 16),
+          SectionCard(
+            title: 'Éléments partagés et déclaration complémentaire',
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                _ReviewLongBlock(
+                  'Circonstances détaillées',
+                  official.complementary.detailedAccidentCircumstances.isEmpty
+                      ? '--'
+                      : official.complementary.detailedAccidentCircumstances,
+                ),
+                if (official.hasInjuries)
+                  _ReviewRow(
+                    'Personnes blessées',
+                    official.complementary.injuredPeople.length.toString(),
+                  ),
+                if (official.hasOtherMaterialDamage)
+                  _ReviewLongBlock(
+                    'Autres dégâts',
+                    official.complementary.otherMaterialDamageDetails,
+                  ),
+                _ReviewRow(
+                  'Police / Garde',
+                  official.complementary.policeIntervened ? 'Oui' : 'Non',
+                ),
+                if (official.complementary.policeIntervened) ...[
+                  _ReviewRow(
+                    'Type de rapport',
+                    [
+                      if (official.complementary.hasPoliceReport) 'Police',
+                      if (official.complementary.hasGardeNationaleReport)
+                        'Garde nationale',
+                    ].join(' / '),
+                  ),
+                  _ReviewRow(
+                    'Poste / brigade',
+                    official.complementary.authorityStation,
+                  ),
+                  _ReviewRow(
+                    'N° procès-verbal',
+                    official.complementary.reportNumber,
+                  ),
+                ],
+                _ReviewRow(
+                  'Conducteur habituel',
+                  official.complementary.isHabitualDriver == null
+                      ? '--'
+                      : official.complementary.isHabitualDriver!
+                      ? 'Oui'
+                      : 'Non',
+                ),
+                _ReviewRow(
+                  'Naissance conducteur',
+                  _formatDate(official.complementary.driverDateOfBirth),
+                ),
+                _ReviewRow(
+                  'Employé de l’assuré',
+                  official.complementary.isEmployeeOfInsured == null
+                      ? '--'
+                      : official.complementary.isEmployeeOfInsured!
+                      ? 'Oui'
+                      : 'Non',
+                ),
+                _ReviewRow(
+                  'Qualité du conducteur',
+                  official.complementary.driverCapacity.isEmpty
+                      ? '--'
+                      : official.complementary.driverCapacity,
+                ),
+                _ReviewRow(
+                  'Garage habituel',
+                  official.complementary.usualGarage.isEmpty
+                      ? '--'
+                      : official.complementary.usualGarage,
+                ),
+                _ReviewRow(
+                  'Motif du trajet',
+                  official.complementary.tripPurpose.isEmpty
+                      ? '--'
+                      : official.complementary.tripPurpose,
+                ),
+                _ReviewRow(
+                  'Lieu d’expertise',
+                  official.complementary.expertiseGarage.isEmpty
+                      ? '--'
+                      : official.complementary.expertiseGarage,
+                ),
+                _ReviewRow(
+                  'Disponibilité expertise',
+                  _formatDate(official.complementary.expertiseAvailableAt),
+                ),
+                if (official.hasOtherMaterialDamage) ...[
+                  _ReviewRow(
+                    'Propriétaire des biens',
+                    official.complementary.otherDamageOwnerName.isEmpty
+                        ? '--'
+                        : official.complementary.otherDamageOwnerName,
+                  ),
+                  _ReviewRow(
+                    'Adresse du propriétaire',
+                    official.complementary.otherDamageOwnerAddress.isEmpty
+                        ? '--'
+                        : official.complementary.otherDamageOwnerAddress,
+                  ),
+                ],
+                for (final person in official.complementary.injuredPeople)
+                  _ReviewLongBlock(
+                    'Personne blessée',
+                    [
+                          '${person['firstName'] ?? ''} ${person['lastName'] ?? person['description'] ?? ''}'
+                              .trim(),
+                          person['address'],
+                          person['injuryDetails'],
+                          person['careFacility'],
+                        ]
+                        .where((value) => value?.toString().isNotEmpty ?? false)
+                        .join(' · '),
+                  ),
+                _ReviewRow(
+                  'Déclaration',
+                  '${official.complementary.declarationPlace} · ${_formatDate(official.complementary.declarationDate)}',
+                ),
+                _ReviewRow(
+                  'Signature assuré',
+                  official.complementary.insuredSignature.isEmpty
+                      ? 'Non signée'
+                      : 'Signée',
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 16),
+
           // section mte3 driver info
           SectionCard(
-            title: 'Conducteur',
+            title: 'Données documentaires conservées (support)',
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
@@ -229,46 +388,43 @@ class ConstatReviewScreen extends ConsumerWidget {
               children: [
                 _ReviewRow(
                   'Numéro d\'assurance',
-                  (constat?.partyAInsuranceSnapshot?['insuranceNumber']
-                          as String?) ??
-                      (constat?.insuranceSnapshot?['insuranceNumber']
-                          as String?) ??
-                      insurance?.insuranceNumber ??
-                      '--',
+                  InsuranceSummaryMapper.contractNumber(
+                    constat?.partyAInsuranceSnapshot ??
+                        constat?.insuranceSnapshot,
+                    fallback: insurance,
+                  ),
                 ),
                 _ReviewRow(
                   'Compagnie',
-                  (constat?.partyAInsuranceSnapshot?['companyName']
-                          as String?) ??
-                      (constat?.insuranceSnapshot?['companyName'] as String?) ??
-                      insurance?.companyName ??
-                      '--',
+                  InsuranceSummaryMapper.companyName(
+                    constat?.partyAInsuranceSnapshot ??
+                        constat?.insuranceSnapshot,
+                    fallback: insurance,
+                  ),
                 ),
                 _ReviewRow(
                   'Souscripteur',
-                  (constat?.partyAInsuranceSnapshot?['policyHolderName']
-                          as String?) ??
-                      (constat?.insuranceSnapshot?['policyHolderName']
-                          as String?) ??
-                      insurance?.policyHolderName ??
-                      '--',
+                  InsuranceSummaryMapper.insuredFullName(
+                    constat?.partyAInsuranceSnapshot ??
+                        constat?.insuranceSnapshot,
+                    fallback: insurance,
+                  ),
                 ),
                 _ReviewRow(
                   'Type de contrat',
-                  (constat?.partyAInsuranceSnapshot?['policyType']
-                          as String?) ??
-                      (constat?.insuranceSnapshot?['policyType'] as String?) ??
-                      insurance?.policyType ??
-                      '--',
+                  InsuranceSummaryMapper.contractType(
+                    constat?.partyAInsuranceSnapshot ??
+                        constat?.insuranceSnapshot,
+                    fallback: insurance,
+                  ),
                 ),
 
                 // warning ken insurance number mte3 Party A mawjoudch
-                if (((constat?.partyAInsuranceSnapshot?['insuranceNumber'] ??
-                                constat?.insuranceSnapshot?['insuranceNumber'])
-                            as String?)
-                        ?.trim()
-                        .isEmpty ??
-                    true) ...[
+                if (InsuranceSummaryMapper.contractNumber(
+                  constat?.partyAInsuranceSnapshot ??
+                      constat?.insuranceSnapshot,
+                  fallback: insurance,
+                ).isEmpty) ...[
                   const SizedBox(height: 12),
                   Container(
                     padding: const EdgeInsets.all(12),
@@ -311,27 +467,27 @@ class ConstatReviewScreen extends ConsumerWidget {
                 children: [
                   _ReviewRow(
                     'Numéro d\'assurance',
-                    (constat?.partyBTargetInsuranceSnapshot?['insuranceNumber']
-                            as String?) ??
-                        '--',
+                    InsuranceSummaryMapper.contractNumber(
+                      constat?.partyBTargetInsuranceSnapshot,
+                    ),
                   ),
                   _ReviewRow(
                     'Compagnie',
-                    (constat?.partyBTargetInsuranceSnapshot?['companyName']
-                            as String?) ??
-                        '--',
+                    InsuranceSummaryMapper.companyName(
+                      constat?.partyBTargetInsuranceSnapshot,
+                    ),
                   ),
                   _ReviewRow(
                     'Souscripteur',
-                    (constat?.partyBTargetInsuranceSnapshot?['policyHolderName']
-                            as String?) ??
-                        '--',
+                    InsuranceSummaryMapper.insuredFullName(
+                      constat?.partyBTargetInsuranceSnapshot,
+                    ),
                   ),
                   _ReviewRow(
                     'Type de contrat',
-                    (constat?.partyBTargetInsuranceSnapshot?['policyType']
-                            as String?) ??
-                        '--',
+                    InsuranceSummaryMapper.contractType(
+                      constat?.partyBTargetInsuranceSnapshot,
+                    ),
                   ),
                 ],
               ),
@@ -377,16 +533,17 @@ class ConstatReviewScreen extends ConsumerWidget {
                 AppButton(
                   label: 'Continuer vers la signature',
                   icon: Icons.arrow_forward_rounded,
-                  onPressed: () =>
-                      context.push(RouteNames.constatSignaturePath),
+                  onPressed: reconstructionError == null
+                      ? () => context.push(RouteNames.constatSignaturePath)
+                      : null,
                 ),
                 const SizedBox(height: 12),
 
                 AppButton(
-                  label: 'Retour aux photos et dégâts',
+                  label: 'Retour à la reconstitution',
                   icon: Icons.arrow_back_rounded,
                   variant: AppButtonVariant.secondary,
-                  onPressed: () => context.push(RouteNames.photosDamagePath),
+                  onPressed: constat == null ? null : editReconstruction,
                 ),
               ],
             ),
@@ -398,6 +555,95 @@ class ConstatReviewScreen extends ConsumerWidget {
 }
 
 // full-width block for long text fields in review: label on top, value below
+class _OfficialPartyReview extends StatelessWidget {
+  const _OfficialPartyReview({required this.letter, required this.party});
+
+  final String letter;
+  final OfficialPartyForm party;
+
+  @override
+  Widget build(BuildContext context) => SectionCard(
+    title: 'Partie / Véhicule $letter',
+    child: Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        _ReviewRow(
+          'Conducteur',
+          party.displayDriverName.isEmpty ? '--' : party.displayDriverName,
+        ),
+        _ReviewRow(
+          'Permis',
+          party.licenseNumber.isEmpty ? '--' : party.licenseNumber,
+        ),
+        _ReviewRow(
+          'Adresse conducteur',
+          party.driverAddress.isEmpty ? '--' : party.driverAddress,
+        ),
+        _ReviewRow('Permis délivré le', _formatDate(party.licenseIssueDate)),
+        _ReviewRow(
+          'Assuré',
+          '${party.insuredFirstName} ${party.insuredLastName}'.trim().isEmpty
+              ? '--'
+              : '${party.insuredFirstName} ${party.insuredLastName}'.trim(),
+        ),
+        _ReviewRow(
+          'Téléphone assuré',
+          party.insuredPhoneNumber.isEmpty ? '--' : party.insuredPhoneNumber,
+        ),
+        _ReviewRow(
+          'Adresse assuré',
+          party.insuredAddress.isEmpty ? '--' : party.insuredAddress,
+        ),
+        _ReviewRow(
+          'Profession assuré',
+          party.insuredProfession.isEmpty ? '--' : party.insuredProfession,
+        ),
+        _ReviewRow(
+          'Véhicule',
+          '${party.brand} ${party.vehicleTypeOrModel}'.trim().isEmpty
+              ? '--'
+              : '${party.brand} ${party.vehicleTypeOrModel}'.trim(),
+        ),
+        _ReviewRow(
+          'Immatriculation',
+          party.plateNumber.isEmpty ? '--' : party.plateNumber,
+        ),
+        _ReviewRow(
+          'Assurance',
+          party.companyName.isEmpty
+              ? '--'
+              : '${party.companyName} · ${party.insuranceNumber}',
+        ),
+        _ReviewRow('Trajet', '${party.comingFrom} → ${party.goingTo}'.trim()),
+        _ReviewRow(
+          'Validité assurance',
+          '${_formatDate(party.insuranceValidFrom)} → ${_formatDate(party.insuranceValidTo)}',
+        ),
+        _ReviewRow(
+          'Circonstances cochées',
+          party.circumstanceIds.length.toString(),
+        ),
+        _ReviewRow(
+          'Point de choc',
+          party.initialImpact == null ? 'Non renseigné' : 'Enregistré',
+        ),
+        _ReviewLongBlock(
+          'Dégâts apparents',
+          party.apparentDamage.isEmpty ? '--' : party.apparentDamage,
+        ),
+        _ReviewLongBlock(
+          'Observations',
+          party.observations.isEmpty ? '--' : party.observations,
+        ),
+        _ReviewRow(
+          'Signature',
+          party.signature.isEmpty ? 'Non signée' : 'Signée',
+        ),
+      ],
+    ),
+  );
+}
+
 class _ReviewLongBlock extends StatelessWidget {
   const _ReviewLongBlock(this.label, this.value);
 
@@ -479,6 +725,13 @@ String _formatDateTime(DateTime? value) {
   final hour = value.hour.toString().padLeft(2, '0');
   final minute = value.minute.toString().padLeft(2, '0');
   return '${value.year}-$month-$day $hour:$minute';
+}
+
+String _formatDate(DateTime? value) {
+  if (value == null) return '--';
+  final month = value.month.toString().padLeft(2, '0');
+  final day = value.day.toString().padLeft(2, '0');
+  return '${value.year}-$month-$day';
 }
 
 // t7awel constat status l label readable

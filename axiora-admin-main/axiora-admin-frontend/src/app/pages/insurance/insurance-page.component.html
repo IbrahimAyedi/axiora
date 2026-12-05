@@ -1,0 +1,328 @@
+<section class="hero">
+  <div>
+    <p class="eyebrow">Assurance · révision sécurisée</p>
+    <h1>Changements d’assurance</h1>
+    <p class="lead">
+      Consultez les demandes de changement et enregistrez votre décision.
+    </p>
+  </div>
+  <button type="button" (click)="retry()" [disabled]="loading">Actualiser</button>
+</section>
+
+@if (loading) {
+  <div class="state" role="status">Chargement des demandes d’assurance…</div>
+} @else if (error === 'permission-denied') {
+  <div class="state state--error" role="alert">
+    Accès refusé à la file des changements d’assurance.
+    <button type="button" (click)="retry()">Réessayer</button>
+  </div>
+} @else if (error) {
+  <div class="state state--error" role="alert">
+    La file est momentanément indisponible.
+    <button type="button" (click)="retry()">Réessayer</button>
+  </div>
+} @else if (requests.length === 0) {
+  <div class="state empty-state">
+    <strong>Aucune demande d’assurance</strong><span>La file est vide.</span>
+  </div>
+} @else {
+  <section class="workspace">
+    <article class="panel list-panel">
+      <div class="panel__header">
+        <div>
+          <h2>File de révision</h2>
+          <span>{{ filteredRequests().length }} résultat(s)</span>
+        </div>
+      </div>
+      @if (limited) {
+        <div class="state limit-notice" role="note">
+          Affichage limité aux 50 demandes les plus récentes.
+        </div>
+      }
+      <form class="filters" [formGroup]="filtersForm" (ngSubmit)="applyFilters()">
+        <label>
+          <span>Recherche</span>
+          <input
+            formControlName="search"
+            placeholder="Nom, UID, email, numéro…"
+            (input)="applyFilters()"
+          />
+        </label>
+        <label>
+          <span>Statut</span>
+          <select formControlName="status" (change)="applyFilters()">
+            <option value="">Tous les statuts</option>
+            <option value="pending">En attente</option>
+            <option value="approved">Approuvée</option>
+            <option value="rejected">Rejetée</option>
+            <option value="unknown">Inconnu</option>
+          </select>
+        </label>
+        <button type="button" class="secondary" (click)="resetFilters()">Réinitialiser</button>
+      </form>
+
+      @if (filteredRequests().length === 0) {
+        <div class="state">Aucune demande ne correspond aux filtres.</div>
+      } @else {
+        <div class="request-list">
+          @for (request of paginatedRequests(); track request.id) {
+            <button
+              type="button"
+              class="request-card"
+              [class.request-card--selected]="selectedId === request.id"
+              (click)="selectRequest(request.id)"
+            >
+              <div class="card-top">
+                <strong>{{ request.userFullName || 'Demandeur non renseigné' }}</strong>
+                <span [class]="'status-badge status-' + request.status">
+                  {{ statusLabel(request.status) }}
+                </span>
+              </div>
+              <span class="document-id">{{ request.id }}</span>
+              <p>
+                {{ request.oldInsuranceNumber || 'Numéro actuel absent' }}
+                <span aria-hidden="true">→</span>
+                {{ request.requestedInsuranceNumber || 'Nouveau numéro absent' }}
+              </p>
+              <div class="meta">
+                <span>{{ dateLabel(request.createdAt) }}</span>
+                @if (request.malformed) {
+                  <span class="warning">Données invalides</span>
+                }
+              </div>
+            </button>
+          }
+        </div>
+        <div class="pagination">
+          <button type="button" [disabled]="currentPage === 1" (click)="setPage(currentPage - 1)">
+            Précédent
+          </button>
+          <span>Page {{ currentPage }} / {{ totalPages() }}</span>
+          <button
+            type="button"
+            [disabled]="currentPage === totalPages()"
+            (click)="setPage(currentPage + 1)"
+          >
+            Suivant
+          </button>
+        </div>
+      }
+    </article>
+
+    <article class="panel detail-panel">
+      <div class="panel__header">
+        <div>
+          <h2>Détail de la demande</h2>
+          <span>Document Firestore canonique</span>
+        </div>
+        @if (selectedId) {
+          <button type="button" class="secondary" (click)="closeDetail()">Fermer</button>
+        }
+      </div>
+
+      @if (selectedRequest; as request) {
+        <div class="detail-stack">
+          <section class="detail-box detail-hero">
+            <div>
+              <span>Demande</span><strong>{{ request.id }}</strong>
+            </div>
+            <span [class]="'status-badge status-' + request.status">
+              {{ statusLabel(request.status) }}
+            </span>
+          </section>
+
+          @if (reviewState.status === 'success' && reviewState.result; as result) {
+            <div class="review-banner review-banner--success" role="status">
+              Révision enregistrée :
+              {{ result.decision === 'approved' ? 'demande approuvée' : 'demande rejetée' }}.
+            </div>
+          }
+          @if (reviewError) {
+            <div class="review-banner review-banner--error" role="alert">{{ reviewError }}</div>
+          }
+          @if (request.malformed) {
+            <div class="review-banner review-banner--error" role="alert">
+              Cette demande contient des données incohérentes. Les actions sont désactivées.
+            </div>
+          }
+
+          @if (canReview) {
+            <section class="detail-box review-panel" aria-labelledby="insurance-review-title">
+              <div>
+                <h3 id="insurance-review-title">Révision administrateur</h3>
+                <p>L’approbation modifie le profil et les index d’assurance atomiquement.</p>
+              </div>
+              <div class="review-actions">
+                <button
+                  type="button"
+                  class="approve-button"
+                  [disabled]="reviewState.status === 'submitting'"
+                  (click)="openApproveDialog()"
+                >
+                  Approuver
+                </button>
+                <button
+                  type="button"
+                  class="reject-button"
+                  [disabled]="reviewState.status === 'submitting'"
+                  (click)="openRejectDialog()"
+                >
+                  Rejeter
+                </button>
+              </div>
+            </section>
+          }
+
+          @if (reviewDialog) {
+            <section
+              class="detail-box review-dialog"
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="insurance-dialog-title"
+            >
+              <h3 id="insurance-dialog-title">
+                {{ reviewDialog === 'approve' ? 'Confirmer l’approbation' : 'Confirmer le rejet' }}
+              </h3>
+              @if (reviewDialog === 'approve') {
+                <p>
+                  Confirmer le remplacement de
+                  <strong>{{ request.oldInsuranceNumber }}</strong> par
+                  <strong>{{ request.requestedInsuranceNumber }}</strong> ?
+                </p>
+              } @else {
+                <label for="insurance-reject-comment">
+                  Motif du rejet <span aria-hidden="true">*</span>
+                </label>
+                <textarea
+                  id="insurance-reject-comment"
+                  rows="4"
+                  [value]="rejectComment"
+                  [disabled]="reviewState.status === 'submitting'"
+                  [attr.aria-invalid]="rejectValidation"
+                  [attr.aria-describedby]="rejectValidation ? 'insurance-reject-error' : null"
+                  (input)="setRejectComment($event)"
+                ></textarea>
+                @if (rejectValidation) {
+                  <p id="insurance-reject-error" class="field-error" role="alert">
+                    Un motif de rejet est obligatoire.
+                  </p>
+                }
+              }
+              <div class="dialog-actions">
+                <button
+                  type="button"
+                  class="secondary"
+                  [disabled]="reviewState.status === 'submitting'"
+                  (click)="cancelReview()"
+                >
+                  Annuler
+                </button>
+                <button
+                  type="button"
+                  [class.approve-button]="reviewDialog === 'approve'"
+                  [class.reject-button]="reviewDialog === 'reject'"
+                  [disabled]="reviewState.status === 'submitting'"
+                  (click)="confirmReview()"
+                >
+                  {{ reviewState.status === 'submitting' ? 'Enregistrement…' : 'Confirmer' }}
+                </button>
+              </div>
+            </section>
+          }
+
+          <section class="detail-box">
+            <h3>Demande</h3>
+            <dl>
+              <div>
+                <dt>Identifiant</dt>
+                <dd>{{ request.id }}</dd>
+              </div>
+              <div>
+                <dt>Statut</dt>
+                <dd>{{ statusLabel(request.status) }}</dd>
+              </div>
+              <div>
+                <dt>Créée le</dt>
+                <dd>{{ dateLabel(request.createdAt) }}</dd>
+              </div>
+              @if (request.reason) {
+                <div class="wide">
+                  <dt>Motif du demandeur</dt>
+                  <dd>{{ request.reason }}</dd>
+                </div>
+              }
+            </dl>
+          </section>
+
+          <section class="detail-box">
+            <h3>Demandeur</h3>
+            <dl>
+              <div>
+                <dt>Nom déclaré</dt>
+                <dd>{{ request.userFullName || 'Non renseigné' }}</dd>
+              </div>
+              <div>
+                <dt>Email déclaré</dt>
+                <dd>{{ request.userEmail || 'Non renseigné' }}</dd>
+              </div>
+              <div class="wide">
+                <dt>UID</dt>
+                <dd>{{ request.userId || 'Non renseigné' }}</dd>
+              </div>
+            </dl>
+          </section>
+
+          <section class="detail-box insurance-comparison">
+            <h3>Modification demandée</h3>
+            <div class="comparison-grid">
+              <div>
+                <span>Numéro actuel</span
+                ><strong>{{ request.oldInsuranceNumber || 'Non renseigné' }}</strong>
+              </div>
+              <span class="comparison-arrow" aria-hidden="true">→</span>
+              <div>
+                <span>Nouveau numéro</span
+                ><strong>{{ request.requestedInsuranceNumber || 'Non renseigné' }}</strong>
+              </div>
+            </div>
+          </section>
+
+          @if (request.status === 'approved' || request.status === 'rejected') {
+            <section class="detail-box audit-panel">
+              <h3>Historique de la révision</h3>
+              <dl>
+                <div>
+                  <dt>Décision</dt>
+                  <dd>{{ statusLabel(request.status) }}</dd>
+                </div>
+                <div>
+                  <dt>Date</dt>
+                  <dd>{{ dateLabel(request.reviewedAt) }}</dd>
+                </div>
+                <div class="wide">
+                  <dt>Administrateur (UID)</dt>
+                  <dd>{{ request.reviewedBy || 'Non renseigné' }}</dd>
+                </div>
+                @if (request.adminComment) {
+                  <div class="wide">
+                    <dt>Commentaire</dt>
+                    <dd>{{ request.adminComment }}</dd>
+                  </div>
+                }
+              </dl>
+            </section>
+          }
+
+          <section class="detail-box documents-panel">
+            <h3>Documents justificatifs</h3>
+            <p>Le contrat canonique actuel ne référence aucun document ou justificatif.</p>
+          </section>
+        </div>
+      } @else if (selectedId) {
+        <div class="state state--error">Cette demande n’existe pas dans la file accessible.</div>
+      } @else {
+        <div class="state detail-empty">Sélectionnez une demande pour consulter son détail.</div>
+      }
+    </article>
+  </section>
+}

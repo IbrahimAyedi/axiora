@@ -1,0 +1,4 @@
+# Manifest hashes are over exact UTF-8 bytes. Keep SQL stable on Windows checkouts.
+sql/*.sql text eol=lf
+sql/*.json text eol=lf
+sql/V0*__*.sql -text !eol

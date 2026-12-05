@@ -3,110 +3,87 @@ import 'package:flutter/material.dart';
 import 'app_colors.dart';
 
 abstract final class AppTextStyles {
-  // ── Font family ───────────────────────────────────────────────────────────
-  // Uses Inter via `fontFamily` set in AppTheme. All styles here just define
-  // the weight/size/height/color — no need to repeat fontFamily per style.
+  static const fontFamily = 'Inter';
+  static const fontFallback = ['Noto Sans Arabic'];
 
   static const textTheme = TextTheme(
-    // ── Display ─────────────────────────────────────────────────────────────
     displaySmall: TextStyle(
-      fontSize: 36,
-      fontWeight: FontWeight.w800,
-      height: 1.1,
-      letterSpacing: -0.5,
+      fontSize: 32,
+      height: 40 / 32,
+      fontWeight: FontWeight.w700,
       color: AppColors.textPrimary,
     ),
-
-    // ── Headlines ────────────────────────────────────────────────────────────
     headlineLarge: TextStyle(
-      fontSize: 30,
-      fontWeight: FontWeight.w800,
-      height: 1.15,
-      letterSpacing: -0.3,
+      fontSize: 28,
+      height: 36 / 28,
+      fontWeight: FontWeight.w700,
       color: AppColors.textPrimary,
     ),
     headlineMedium: TextStyle(
       fontSize: 24,
-      fontWeight: FontWeight.w700,
-      height: 1.2,
-      letterSpacing: -0.2,
+      height: 32 / 24,
+      fontWeight: FontWeight.w600,
       color: AppColors.textPrimary,
     ),
     headlineSmall: TextStyle(
       fontSize: 20,
-      fontWeight: FontWeight.w700,
-      height: 1.25,
-      letterSpacing: -0.1,
+      height: 28 / 20,
+      fontWeight: FontWeight.w600,
       color: AppColors.textPrimary,
     ),
-
-    // ── Titles ────────────────────────────────────────────────────────────────
     titleLarge: TextStyle(
       fontSize: 18,
-      fontWeight: FontWeight.w700,
-      height: 1.3,
-      letterSpacing: 0.0,
+      height: 24 / 18,
+      fontWeight: FontWeight.w600,
       color: AppColors.textPrimary,
     ),
     titleMedium: TextStyle(
-      fontSize: 15,
+      fontSize: 16,
+      height: 22 / 16,
       fontWeight: FontWeight.w600,
-      height: 1.35,
-      letterSpacing: 0.0,
       color: AppColors.textPrimary,
     ),
     titleSmall: TextStyle(
-      fontSize: 13,
+      fontSize: 14,
+      height: 20 / 14,
       fontWeight: FontWeight.w600,
-      height: 1.35,
-      letterSpacing: 0.1,
       color: AppColors.textPrimary,
     ),
-
-    // ── Body ──────────────────────────────────────────────────────────────────
     bodyLarge: TextStyle(
-      fontSize: 15,
+      fontSize: 16,
+      height: 24 / 16,
       fontWeight: FontWeight.w400,
-      height: 1.55,
-      letterSpacing: 0.0,
       color: AppColors.textPrimary,
     ),
     bodyMedium: TextStyle(
-      fontSize: 13,
+      fontSize: 14,
+      height: 20 / 14,
       fontWeight: FontWeight.w400,
-      height: 1.55,
-      letterSpacing: 0.0,
-      color: AppColors.textSecondary,
+      color: AppColors.textMuted,
     ),
     bodySmall: TextStyle(
-      fontSize: 11,
+      fontSize: 12,
+      height: 16 / 12,
       fontWeight: FontWeight.w400,
-      height: 1.5,
-      letterSpacing: 0.1,
-      color: AppColors.textDisabled,
+      color: AppColors.textMuted,
     ),
-
-    // ── Labels ────────────────────────────────────────────────────────────────
     labelLarge: TextStyle(
       fontSize: 14,
-      fontWeight: FontWeight.w700,
-      height: 1.2,
-      letterSpacing: 0.15,
+      height: 20 / 14,
+      fontWeight: FontWeight.w600,
       color: AppColors.textPrimary,
     ),
     labelMedium: TextStyle(
       fontSize: 12,
-      fontWeight: FontWeight.w600,
-      height: 1.2,
-      letterSpacing: 0.3,
-      color: AppColors.textSecondary,
+      height: 16 / 12,
+      fontWeight: FontWeight.w500,
+      color: AppColors.textMuted,
     ),
     labelSmall: TextStyle(
-      fontSize: 10,
-      fontWeight: FontWeight.w700,
-      height: 1.2,
-      letterSpacing: 0.5,
-      color: AppColors.textSecondary,
+      fontSize: 11,
+      height: 16 / 11,
+      fontWeight: FontWeight.w600,
+      color: AppColors.textMuted,
     ),
   );
 }

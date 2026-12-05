@@ -1,0 +1,49 @@
+<main class="login-shell">
+  <section class="hero">
+    <div class="hero__badge">Axiora Admin</div>
+    <h1>Traitez les sinistres avec un cockpit clair et rapide.</h1>
+    <p>
+      Connectez-vous pour piloter les constats, affecter les experts, suivre les dossiers et
+      garder une vue nette sur l’activité.
+    </p>
+
+    <div class="hero__metrics">
+      <div>
+        <strong>Dashboard</strong>
+        <span>Statistiques & cartes</span>
+      </div>
+      <div>
+        <strong>Dossiers</strong>
+        <span>Décision, suivi, historique</span>
+      </div>
+      <div>
+        <strong>Équipe</strong>
+        <span>Experts & administrateurs</span>
+      </div>
+    </div>
+  </section>
+
+  <section class="panel">
+    <h2>Connexion</h2>
+    <p>Utilisez votre compte administrateur Axiora pour continuer.</p>
+
+    <form class="login-form" [formGroup]="form" (ngSubmit)="submit()">
+      <label>
+        <span>Email</span>
+        <input type="email" formControlName="email" placeholder="admin@axiora.tn" />
+      </label>
+      <label>
+        <span>Mot de passe</span>
+        <input type="password" formControlName="password" placeholder="••••••••" />
+      </label>
+
+      @if (errorMessage) {
+        <div class="error">{{ errorMessage }}</div>
+      }
+
+      <button type="submit" [disabled]="loading" [attr.aria-busy]="loading">
+        {{ loading ? 'Connexion...' : 'Se connecter' }}
+      </button>
+    </form>
+  </section>
+</main>

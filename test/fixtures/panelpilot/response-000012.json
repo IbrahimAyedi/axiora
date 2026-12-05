@@ -1,0 +1,454 @@
+{
+  "conf": 0.25,
+  "cost_estimate": {
+    "complete": true,
+    "currency": "TND",
+    "estimations": [
+      {
+        "action": "replace",
+        "complete": true,
+        "damage_item_ids": [
+          "damage-0"
+        ],
+        "damage_types": [
+          "tire_flat"
+        ],
+        "data_source": "manual_prototype_csv",
+        "max": 530.0,
+        "min": 150.0,
+        "options": {
+          "bas": {
+            "labor": 30,
+            "paint": 0,
+            "parts": 120.0,
+            "total": 150.0
+          },
+          "haut": {
+            "labor": 80,
+            "paint": 0,
+            "parts": 450.0,
+            "total": 530.0
+          },
+          "moyenne": {
+            "labor": 50,
+            "paint": 0,
+            "parts": 285.0,
+            "total": 335.0
+          }
+        },
+        "panel": "front_wheel",
+        "panel_id": "panel-4",
+        "price_provenance": [
+          {
+            "part_name": "pneu standard 15\"",
+            "price_tnd": 120.0,
+            "source": "manual_prototype"
+          },
+          {
+            "part_name": "pneu standard 16\"",
+            "price_tnd": 250.0,
+            "source": "manual_prototype"
+          },
+          {
+            "part_name": "pneu standard 17\"",
+            "price_tnd": 450.0,
+            "source": "manual_prototype"
+          }
+        ],
+        "recommended": {
+          "labor": 80,
+          "paint": 0,
+          "parts": 450.0,
+          "total": 530.0
+        },
+        "recommended_level": "haut",
+        "severity": "élevée",
+        "warnings": []
+      }
+    ],
+    "indicative": true,
+    "max": 530.0,
+    "min": 150.0,
+    "pricing_basis": "Preserved AXIORA manual prototype prices and labor/paint rules; no live market quote.",
+    "recommended_total": 530.0,
+    "region": "Tunis",
+    "vehicle": {
+      "make": "Peugeot",
+      "model": "208",
+      "year": "Any"
+    },
+    "warning": "Estimation indicative de prototype, non contractuelle. Validation par un professionnel requise. Les montants incomplets excluent les pièces sans prix."
+  },
+  "damage_detected": true,
+  "detected_images_count": 1,
+  "estimated_cost": 530.0,
+  "images_count": 1,
+  "imgsz": 640,
+  "iou": 0.7,
+  "ok": true,
+  "pipeline": "PanelPilot",
+  "request_id": "7393b9a6bfb047aab1359eaa49ae3a43",
+  "results": [
+    {
+      "annotated_image": "001_upload_detected.jpg",
+      "annotated_image_url": "/api/results/7393b9a6bfb047aab1359eaa49ae3a43/001_upload_detected.jpg",
+      "best_confidence_by_class": {
+        "tire_flat": 0.9728
+      },
+      "classes_count": {
+        "tire_flat": 1
+      },
+      "cost_estimate": {
+        "complete": true,
+        "currency": "TND",
+        "estimations": [
+          {
+            "action": "replace",
+            "complete": true,
+            "damage_item_ids": [
+              "damage-0"
+            ],
+            "damage_types": [
+              "tire_flat"
+            ],
+            "data_source": "manual_prototype_csv",
+            "max": 530.0,
+            "min": 150.0,
+            "options": {
+              "bas": {
+                "labor": 30,
+                "paint": 0,
+                "parts": 120.0,
+                "total": 150.0
+              },
+              "haut": {
+                "labor": 80,
+                "paint": 0,
+                "parts": 450.0,
+                "total": 530.0
+              },
+              "moyenne": {
+                "labor": 50,
+                "paint": 0,
+                "parts": 285.0,
+                "total": 335.0
+              }
+            },
+            "panel": "front_wheel",
+            "panel_id": "panel-4",
+            "price_provenance": [
+              {
+                "part_name": "pneu standard 15\"",
+                "price_tnd": 120.0,
+                "source": "manual_prototype"
+              },
+              {
+                "part_name": "pneu standard 16\"",
+                "price_tnd": 250.0,
+                "source": "manual_prototype"
+              },
+              {
+                "part_name": "pneu standard 17\"",
+                "price_tnd": 450.0,
+                "source": "manual_prototype"
+              }
+            ],
+            "recommended": {
+              "labor": 80,
+              "paint": 0,
+              "parts": 450.0,
+              "total": 530.0
+            },
+            "recommended_level": "haut",
+            "severity": "élevée",
+            "warnings": []
+          }
+        ],
+        "indicative": true,
+        "max": 530.0,
+        "min": 150.0,
+        "pricing_basis": "Preserved AXIORA manual prototype prices and labor/paint rules; no live market quote.",
+        "recommended_total": 530.0,
+        "region": "Tunis",
+        "vehicle": {
+          "make": "Peugeot",
+          "model": "208",
+          "year": "Any"
+        },
+        "warning": "Estimation indicative de prototype, non contractuelle. Validation par un professionnel requise. Les montants incomplets excluent les pièces sans prix."
+      },
+      "cost_estimation": {
+        "complete": true,
+        "currency": "TND",
+        "estimations": [
+          {
+            "action": "replace",
+            "complete": true,
+            "damage_item_ids": [
+              "damage-0"
+            ],
+            "damage_types": [
+              "tire_flat"
+            ],
+            "data_source": "manual_prototype_csv",
+            "max": 530.0,
+            "min": 150.0,
+            "options": {
+              "bas": {
+                "labor": 30,
+                "paint": 0,
+                "parts": 120.0,
+                "total": 150.0
+              },
+              "haut": {
+                "labor": 80,
+                "paint": 0,
+                "parts": 450.0,
+                "total": 530.0
+              },
+              "moyenne": {
+                "labor": 50,
+                "paint": 0,
+                "parts": 285.0,
+                "total": 335.0
+              }
+            },
+            "panel": "front_wheel",
+            "panel_id": "panel-4",
+            "price_provenance": [
+              {
+                "part_name": "pneu standard 15\"",
+                "price_tnd": 120.0,
+                "source": "manual_prototype"
+              },
+              {
+                "part_name": "pneu standard 16\"",
+                "price_tnd": 250.0,
+                "source": "manual_prototype"
+              },
+              {
+                "part_name": "pneu standard 17\"",
+                "price_tnd": 450.0,
+                "source": "manual_prototype"
+              }
+            ],
+            "recommended": {
+              "labor": 80,
+              "paint": 0,
+              "parts": 450.0,
+              "total": 530.0
+            },
+            "recommended_level": "haut",
+            "severity": "élevée",
+            "warnings": []
+          }
+        ],
+        "indicative": true,
+        "max": 530.0,
+        "min": 150.0,
+        "pricing_basis": "Preserved AXIORA manual prototype prices and labor/paint rules; no live market quote.",
+        "recommended_total": 530.0,
+        "region": "Tunis",
+        "vehicle": {
+          "make": "Peugeot",
+          "model": "208",
+          "year": "Any"
+        },
+        "warning": "Estimation indicative de prototype, non contractuelle. Validation par un professionnel requise. Les montants incomplets excluent les pièces sans prix."
+      },
+      "damage_detected": true,
+      "damage_items": [
+        {
+          "also_touches": [],
+          "association_method": "mask_overlap",
+          "box": {
+            "height": 338,
+            "width": 329,
+            "x1": 30,
+            "x2": 359,
+            "y1": 217,
+            "y2": 555
+          },
+          "class_id": 5,
+          "class_name": "tire_flat",
+          "confidence": 0.9728,
+          "confidence_percent": 97.28,
+          "cost_information": {
+            "action": "replace",
+            "complete": true,
+            "max": 530.0,
+            "min": 150.0,
+            "shared_panel_scope": true
+          },
+          "cost_scope_id": "panel-4",
+          "grouped_detection_count": 1,
+          "id": "damage-0",
+          "model_class_name": "flat_tire",
+          "panel": "front_wheel",
+          "panel_area_ratio": 0.9977,
+          "panel_confidence": 0.7139,
+          "panel_id": "panel-4",
+          "panel_overlap": 0.7455,
+          "review_required": false,
+          "severity": "élevée",
+          "severity_reasons": [
+            "damage_type:tire_flat",
+            "visible_panel_coverage>=30%"
+          ]
+        }
+      ],
+      "detections": [
+        {
+          "also_touches": [],
+          "association_method": "mask_overlap",
+          "box": {
+            "height": 338,
+            "width": 329,
+            "x1": 30,
+            "x2": 359,
+            "y1": 217,
+            "y2": 555
+          },
+          "class_id": 5,
+          "class_name": "tire_flat",
+          "confidence": 0.9728,
+          "confidence_percent": 97.28,
+          "cost_information": {
+            "action": "replace",
+            "complete": true,
+            "max": 530.0,
+            "min": 150.0,
+            "shared_panel_scope": true
+          },
+          "cost_scope_id": "panel-4",
+          "grouped_detection_count": 1,
+          "id": "damage-0",
+          "model_class_name": "flat_tire",
+          "panel": "front_wheel",
+          "panel_area_ratio": 0.9977,
+          "panel_confidence": 0.7139,
+          "panel_id": "panel-4",
+          "panel_overlap": 0.7455,
+          "review_required": false,
+          "severity": "élevée",
+          "severity_reasons": [
+            "damage_type:tire_flat",
+            "visible_panel_coverage>=30%"
+          ]
+        }
+      ],
+      "detections_count": 1,
+      "estimated_cost": 530.0,
+      "image_shape": {
+        "height": 667,
+        "width": 1000
+      },
+      "original_image": "001_upload.jpg",
+      "parts": [
+        {
+          "area": 76687,
+          "class_id": 6,
+          "confidence": 0.8977,
+          "id": "panel-0",
+          "model_class_name": "Grille",
+          "name": "grille"
+        },
+        {
+          "area": 5728,
+          "class_id": 10,
+          "confidence": 0.8036,
+          "id": "panel-1",
+          "model_class_name": "Headlight",
+          "name": "headlight"
+        },
+        {
+          "area": 80503,
+          "class_id": 13,
+          "confidence": 0.7593,
+          "id": "panel-2",
+          "model_class_name": "Hood",
+          "name": "hood"
+        },
+        {
+          "area": 8598,
+          "class_id": 10,
+          "confidence": 0.7242,
+          "id": "panel-3",
+          "model_class_name": "Headlight",
+          "name": "headlight"
+        },
+        {
+          "area": 83091,
+          "class_id": 1,
+          "confidence": 0.7139,
+          "id": "panel-4",
+          "model_class_name": "Front-wheel",
+          "name": "front_wheel"
+        },
+        {
+          "area": 109314,
+          "class_id": 17,
+          "confidence": 0.5718,
+          "id": "panel-5",
+          "model_class_name": "Front-bumper",
+          "name": "front_bumper"
+        },
+        {
+          "area": 12016,
+          "class_id": 4,
+          "confidence": 0.461,
+          "id": "panel-6",
+          "model_class_name": "Front-door",
+          "name": "front_door"
+        },
+        {
+          "area": 71239,
+          "class_id": 14,
+          "confidence": 0.4342,
+          "id": "panel-7",
+          "model_class_name": "Fender",
+          "name": "fender"
+        },
+        {
+          "area": 6300,
+          "class_id": 4,
+          "confidence": 0.4107,
+          "id": "panel-8",
+          "model_class_name": "Front-door",
+          "name": "front_door"
+        },
+        {
+          "area": 56788,
+          "class_id": 14,
+          "confidence": 0.3705,
+          "id": "panel-9",
+          "model_class_name": "Fender",
+          "name": "fender"
+        },
+        {
+          "area": 81471,
+          "class_id": 14,
+          "confidence": 0.3366,
+          "id": "panel-10",
+          "model_class_name": "Fender",
+          "name": "fender"
+        }
+      ],
+      "pipeline": "PanelPilot",
+      "processing_ms": {
+        "total": 5089.14
+      },
+      "raw_detections_count": 1,
+      "review_required": false,
+      "severity": "élevée",
+      "severity_reasons": [
+        "highest_grouped_finding"
+      ],
+      "severity_version": 2,
+      "status": "damage detected"
+    }
+  ],
+  "severity": "élevée",
+  "success": true,
+  "total_detections": 1
+}

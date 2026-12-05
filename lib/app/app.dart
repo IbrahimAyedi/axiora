@@ -6,6 +6,8 @@ import 'config/app_constants.dart';
 import 'localization/l10n.dart';
 import 'router/app_router.dart';
 import 'theme/app_theme.dart';
+import '../core/services/local_backend.dart';
+import '../core/widgets/local_backend_panel.dart';
 
 // Root widget mte3 l'application.
 // Houni nconfiguriw router, theme, title w localization.
@@ -27,6 +29,7 @@ class App extends ConsumerWidget {
       // Nna7iw debug banner meli fou9
       debugShowCheckedModeBanner: false,
       routerConfig: router,
+      builder: LocalBackendConfig.enabled ? (context, child) => LocalBackendBanner(navigatorKey: router.routerDelegate.navigatorKey, child: child!) : null,
       theme: _lightTheme,
       darkTheme: _darkTheme,
       themeMode: themeMode,

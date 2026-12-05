@@ -1,0 +1,161 @@
+<section class="hero">
+  <div>
+    <p class="eyebrow">Vue d’ensemble</p>
+    <h1>Tableau de bord opérationnel</h1>
+  </div>
+  <button type="button" (click)="retry()">Actualiser les sources</button>
+</section>
+@if (dashboard$ | async; as dashboard) {
+  @if (dashboard.loading) {
+    <div class="state" data-testid="dashboard-loading">
+      Chargement des sources du tableau de bord…
+    </div>
+  }
+  @if (dashboard.partialFailure) {
+    <div class="state state--warning" data-testid="dashboard-partial-error">
+      <strong>Vue partielle</strong
+      ><span
+        >Une ou plusieurs sources sont indisponibles. Les autres indicateurs restent
+        utilisables.</span
+      >
+    </div>
+  }
+  <section class="source-strip" aria-label="État des sources">
+    @for (source of sourcePalette; track source.key) {
+      <div [class]="'source source--' + dashboard.sources[source.key].status">
+        <span>{{ source.label }}</span
+        ><strong>{{ sourceLabel(dashboard.sources[source.key].status) }}</strong>
+      </div>
+    }
+  </section>
+  <section class="overview" aria-label="Indicateurs principaux">
+    <a class="metric" routerLink="/app/constats" data-testid="pending-constats-card"
+      ><span>Constats en attente</span><strong>{{ metricValue(dashboard.pendingConstats) }}</strong
+      ><small>{{ scopeLabel(dashboard.pendingConstats.scope) }}</small
+      ><em>Ouvrir la file →</em></a
+    >
+    <a class="metric" routerLink="/app/insurance" data-testid="pending-insurance-card"
+      ><span>Demandes d’assurance en attente</span
+      ><strong>{{ metricValue(dashboard.pendingInsurance) }}</strong
+      ><small>{{ scopeLabel(dashboard.pendingInsurance.scope) }}</small
+      ><em>Ouvrir les demandes →</em></a
+    >
+    <a class="metric" routerLink="/app/users" data-testid="users-card"
+      ><span>Profils utilisateurs chargés</span><strong>{{ metricValue(dashboard.users) }}</strong
+      ><small>{{ scopeLabel(dashboard.users.scope) }}</small
+      ><em>Ouvrir l’annuaire →</em></a
+    >
+    <a class="metric" routerLink="/app/notifications" data-testid="unread-notifications-card"
+      ><span>Notifications admin non lues</span
+      ><strong>{{ metricValue(dashboard.unreadNotifications) }}</strong
+      ><small>{{ scopeLabel(dashboard.unreadNotifications.scope) }}</small
+      ><em>Ouvrir le centre →</em></a
+    >
+  </section>
+  @if (dashboard.allEmpty) {
+    <div class="state state--empty" data-testid="dashboard-empty">
+      <strong>Aucune donnée opérationnelle</strong
+      ><span>Les files opérationnelles et les notifications sont disponibles et vides.</span>
+    </div>
+  }
+  <section class="dashboard-grid">
+    <article class="panel">
+      <header>
+        <div>
+          <p class="eyebrow">Répartition</p>
+          <h2>Révision des constats</h2>
+        </div>
+        <small>{{ scopeLabel(dashboard.constatDistribution.scope) }}</small>
+      </header>
+      @if (dashboard.constatDistribution.scope === 'unavailable') {
+        <div class="widget-empty">Source indisponible.</div>
+      } @else {
+        <div class="bars">
+          @for (item of dashboard.constatDistribution.items; track item.key) {
+            <div class="bar-row">
+              <span>{{ item.label }}</span>
+              <div class="bar-track">
+                <i [style.width.%]="barWidth(dashboard.constatDistribution, item.value)"></i>
+              </div>
+              <strong>{{ item.value }}</strong>
+            </div>
+          }
+        </div>
+      }
+    </article>
+    <article class="panel">
+      <header>
+        <div>
+          <p class="eyebrow">Répartition</p>
+          <h2>Demandes d’assurance</h2>
+        </div>
+        <small>{{ scopeLabel(dashboard.insuranceDistribution.scope) }}</small>
+      </header>
+      @if (dashboard.insuranceDistribution.scope === 'unavailable') {
+        <div class="widget-empty">Source indisponible.</div>
+      } @else {
+        <div class="bars">
+          @for (item of dashboard.insuranceDistribution.items; track item.key) {
+            <div class="bar-row">
+              <span>{{ item.label }}</span>
+              <div class="bar-track">
+                <i [style.width.%]="barWidth(dashboard.insuranceDistribution, item.value)"></i>
+              </div>
+              <strong>{{ item.value }}</strong>
+            </div>
+          }
+        </div>
+      }
+    </article>
+    <article class="panel">
+      <header>
+        <div>
+          <p class="eyebrow">Répartition</p>
+          <h2>Rôles des profils</h2>
+        </div>
+        <small>{{ scopeLabel(dashboard.userDistribution.scope) }}</small>
+      </header>
+      @if (dashboard.userDistribution.scope === 'unavailable') {
+        <div class="widget-empty">Source indisponible.</div>
+      } @else {
+        <div class="bars">
+          @for (item of dashboard.userDistribution.items; track item.key) {
+            <div class="bar-row">
+              <span>{{ item.label }}</span>
+              <div class="bar-track">
+                <i [style.width.%]="barWidth(dashboard.userDistribution, item.value)"></i>
+              </div>
+              <strong>{{ item.value }}</strong>
+            </div>
+          }
+        </div>
+      }
+    </article>
+  </section>
+  <section class="panel activity">
+    <header>
+      <div>
+        <p class="eyebrow">Chronologie</p>
+        <h2>Activité récente chargée</h2>
+      </div>
+      <small>8 événements maximum · aucune donnée sensible</small>
+    </header>
+    @if (dashboard.recentActivity.length === 0) {
+      <div class="widget-empty" data-testid="activity-empty">Aucune activité datée disponible.</div>
+    } @else {
+      <div class="activity-list" data-testid="recent-activity">
+        @for (item of dashboard.recentActivity; track item.key) {
+          <a [routerLink]="item.route"
+            ><span class="activity-kind">{{ item.label }}</span
+            ><strong>{{ item.detail }}</strong
+            ><time>{{ dateLabel(item.occurredAt) }}</time></a
+          >
+        }
+      </div>
+    }
+  </section>
+  <section class="quick-links" aria-label="Accès rapides">
+    <a routerLink="/app/constats">Constats</a><a routerLink="/app/insurance">Assurance</a
+    ><a routerLink="/app/users">Utilisateurs</a><a routerLink="/app/notifications">Notifications</a>
+  </section>
+}

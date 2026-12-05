@@ -44,6 +44,8 @@ class DamagePrediction {
   // URL mte3 image annotée b bounding boxes
   String? get annotatedImageUrl => primaryResult?.annotatedImageUrl;
 
+  String? get severity => primaryResult?.severity;
+
   // akber confidence men detections kol
   double? get bestConfidence {
     final detections = results.expand((result) => result.detections);
@@ -54,11 +56,21 @@ class DamagePrediction {
         .reduce((a, b) => a > b ? a : b);
   }
 
+  // UI percentage derived from the raw 0..1 model confidence exactly once.
+  double? get bestConfidencePercent {
+    final detections = results.expand((result) => result.detections);
+    if (detections.isEmpty) return null;
+
+    return detections
+        .reduce((a, b) => a.confidence >= b.confidence ? a : b)
+        .confidencePercent;
+  }
+
   // summary text yesta3mlouh UI wala scan note
   String get summary {
     final result = primaryResult;
     if (!damageDetected || result == null || result.detections.isEmpty) {
-      return 'No visible vehicle damage detected by AI.';
+      return 'Aucun dégât visible détecté par l\'IA.';
     }
 
     // nختارو detection eli 3andha highest confidence
@@ -69,9 +81,9 @@ class DamagePrediction {
     // n7awlou class name l readable text
     final label = _humanizeClassName(bestDetection.className);
     final confidence = bestDetection.confidencePercent.toStringAsFixed(1);
-    final suffix = totalDetections == 1 ? 'detection' : 'detections';
+    final suffix = totalDetections == 1 ? 'détection' : 'détections';
 
-    return 'Damage detected: $label at $confidence% confidence '
+    return 'Dégât détecté : $label à $confidence% de confiance '
         '($totalDetections $suffix).';
   }
 
@@ -153,6 +165,7 @@ class DamagePredictionResult {
     this.annotatedImageUrl,
     this.originalImage,
     this.status,
+    this.severity,
   });
 
   // true ken image hedhi فيها damage
@@ -172,6 +185,7 @@ class DamagePredictionResult {
 
   // status jey mel API
   final String? status;
+  final String? severity;
 
   // liste mte3 detections fi image
   final List<DamageDetection> detections;
@@ -191,6 +205,7 @@ class DamagePredictionResult {
       'annotatedImageUrl': annotatedImageUrl,
       'originalImage': originalImage,
       'status': status,
+      'severity': severity,
       'classesCount': classesCount,
       'bestConfidenceByClass': bestConfidenceByClass,
       'detections': detections.map((detection) => detection.toJson()).toList(),
@@ -224,6 +239,7 @@ class DamagePredictionResult {
       ),
       originalImage: json['original_image'] as String?,
       status: json['status'] as String?,
+      severity: json['severity'] as String?,
       detections: List<DamageDetection>.unmodifiable(detections),
       classesCount: _intMapFromJson(json['classes_count']),
       bestConfidenceByClass: _doubleMapFromJson(
@@ -240,6 +256,12 @@ class DamageDetection {
     required this.className,
     required this.confidence,
     required this.confidencePercent,
+    this.panel,
+    this.severity,
+    this.reviewRequired = false,
+    this.costMin,
+    this.costMax,
+    this.costComplete = true,
   });
 
   // id mte3 damage class
@@ -253,6 +275,40 @@ class DamageDetection {
 
   // confidence percentage
   final double confidencePercent;
+  final String? panel;
+  final String? severity;
+  final bool reviewRequired;
+  final double? costMin;
+  final double? costMax;
+  final bool costComplete;
+
+  String get panelDisplayName => switch (panel) {
+    null || 'unassigned' => 'Panneau non attribué',
+    'front_bumper' => 'Pare-chocs avant',
+    'rear_bumper' => 'Pare-chocs arrière',
+    'hood' => 'Capot',
+    'headlight' => 'Phare',
+    'taillight' => 'Feu arrière',
+    'windshield' => 'Pare-brise',
+    'front_door' => 'Porte avant',
+    'rear_door' => 'Porte arrière',
+    'front_fender' => 'Aile avant',
+    'rear_fender' => 'Aile arrière',
+    'fender' => 'Aile avant',
+    'quarter_panel' => 'Panneau arrière',
+    'front_wheel' => 'Roue avant',
+    'rear_wheel' => 'Roue arrière',
+    'front_window' => 'Vitre avant',
+    'rear_window' => 'Vitre arrière',
+    'rear_windshield' => 'Lunette arrière',
+    'rocker_panel' => 'Bas de caisse',
+    'grille' => 'Calandre',
+    'license_plate' => 'Plaque',
+    'mirror' => 'Rétroviseur',
+    'trunk' => 'Coffre',
+    'roof' => 'Toit',
+    _ => _humanizeClassName(panel!),
+  };
 
   // display name readable
   String get displayName => _humanizeClassName(className);
@@ -264,6 +320,12 @@ class DamageDetection {
       'className': className,
       'confidence': confidence,
       'confidencePercent': confidencePercent,
+      'panel': panel,
+      'severity': severity,
+      'reviewRequired': reviewRequired,
+      'costMin': costMin,
+      'costMax': costMax,
+      'costComplete': costComplete,
     };
   }
 
@@ -279,12 +341,33 @@ class DamageDetection {
         json['confidence_percent'],
         fallback: confidence * 100,
       ),
+      panel: json['panel'] as String?,
+      severity: json['severity'] as String?,
+      reviewRequired: json['review_required'] == true,
+      costMin: json['cost_information'] is Map
+          ? _doubleFromJson(json['cost_information']['min'])
+          : null,
+      costMax: json['cost_information'] is Map
+          ? _doubleFromJson(json['cost_information']['max'])
+          : null,
+      costComplete:
+          json['cost_information'] is! Map ||
+          json['cost_information']['complete'] != false,
     );
   }
 }
 
 // t7awel class name men snake_case l readable text
 String _humanizeClassName(String value) {
+  const damageLabels = {
+    'dent': 'Bosse',
+    'scratch': 'Rayure',
+    'crack': 'Fissure',
+    'glass_shatter': 'Vitre brisée',
+    'lamp_broken': 'Phare cassé',
+    'tire_flat': 'Pneu dégonflé',
+  };
+  if (damageLabels.containsKey(value)) return damageLabels[value]!;
   final words = value
       .replaceAll('_', ' ')
       .split(' ')
@@ -312,22 +395,7 @@ String? _normalizeImageUrl(Object? rawValue, Uri endpoint) {
   }
 
   // ken URL mahech localhost, nرجعوها kif ma hiya
-  final isLocalhost =
-      parsed.host == '127.0.0.1' ||
-      parsed.host == 'localhost' ||
-      parsed.host == '0.0.0.0';
-  if (!isLocalhost) return parsed.toString();
-
-  // ken backend رجع localhost, nبدلو host b host mte3 endpoint
-  return Uri(
-    scheme: endpoint.scheme,
-    userInfo: endpoint.userInfo,
-    host: endpoint.host,
-    port: endpoint.hasPort ? endpoint.port : null,
-    path: parsed.path,
-    query: parsed.query,
-    fragment: parsed.fragment,
-  ).toString();
+  return parsed.toString();
 }
 
 // t7awel value l int safely
@@ -384,6 +452,7 @@ class CostEstimation {
     this.vehicleMake,
     this.vehicleModel,
     this.vehicleYear,
+    this.partEstimates = const [],
   });
 
   // recommended repair total in TND (null = not available)
@@ -409,6 +478,7 @@ class CostEstimation {
 
   // vehicle year extracted by backend
   final int? vehicleYear;
+  final List<RepairCostLine> partEstimates;
 
   // true ken fama estimation ta3rad
   bool get hasEstimation => recommendedTotal != null || options.isNotEmpty;
@@ -423,6 +493,8 @@ class CostEstimation {
       'vehicleMake': vehicleMake,
       'vehicleModel': vehicleModel,
       'vehicleYear': vehicleYear,
+      if (partEstimates.isNotEmpty)
+        'estimations': partEstimates.map((item) => item.data).toList(),
     };
   }
 
@@ -432,16 +504,22 @@ class CostEstimation {
     if (estimationsJson is List && estimationsJson.isNotEmpty) {
       double totalBas = 0, totalMoyenne = 0, totalHaut = 0;
       double totalRecommended = 0;
-      String? firstLevel;
-      String? firstDataSource;
+      String? aggregateLevel;
+      final dataSources = <String>{};
       final allWarnings = <String>[];
 
       for (final item in estimationsJson) {
         if (item is! Map) continue;
         final est = Map<String, dynamic>.from(item);
 
-        firstLevel ??= est['recommended_level'] as String?;
-        firstDataSource ??= est['data_source'] as String?;
+        final level = est['recommended_level'] as String?;
+        if (_severityRank(level) > _severityRank(aggregateLevel)) {
+          aggregateLevel = level;
+        }
+        final dataSource = est['data_source'] as String?;
+        if (dataSource != null && dataSource.isNotEmpty) {
+          dataSources.add(dataSource);
+        }
 
         final rawOpts = est['options'];
         if (rawOpts is Map) {
@@ -487,13 +565,20 @@ class CostEstimation {
 
       return CostEstimation(
         recommendedTotal: totalRecommended > 0 ? totalRecommended : null,
-        recommendedLevel: firstLevel,
+        recommendedLevel: aggregateLevel,
         options: Map.unmodifiable(options),
-        dataSource: firstDataSource,
+        dataSource: dataSources.length > 1
+            ? 'mixed'
+            : (dataSources.isEmpty ? null : dataSources.first),
         warnings: List.unmodifiable(allWarnings),
         vehicleMake: vehicleMake,
         vehicleModel: vehicleModel,
         vehicleYear: vehicleYear,
+        partEstimates: [
+          for (final item in estimationsJson.whereType<Map>())
+            if (item['panel'] is String && item['recommended'] is Map)
+              RepairCostLine(Map<String, dynamic>.from(item)),
+        ],
       );
     }
 
@@ -522,8 +607,9 @@ class CostEstimation {
       final parsed = _doubleFromJson(rawTotal);
       if (parsed > 0) recommendedTotal = parsed;
     }
-    recommendedTotal ??=
-        (recommendedLevel != null ? options[recommendedLevel] : null);
+    recommendedTotal ??= (recommendedLevel != null
+        ? options[recommendedLevel]
+        : null);
 
     final rawWarnings = json['warnings'];
     final warnings = rawWarnings is List
@@ -564,4 +650,41 @@ class CostEstimation {
       vehicleYear: vehicleYear,
     );
   }
+}
+
+class RepairCostLine {
+  const RepairCostLine(this.data);
+
+  final Map<String, dynamic> data;
+  String get panel => switch (data['panel']) {
+    'unassigned' => 'Panneau à confirmer',
+    'front_bumper' => 'Pare-chocs avant',
+    'rear_bumper' => 'Pare-chocs arrière',
+    'fender' => 'Aile',
+    'front_door' => 'Porte avant',
+    'rear_door' => 'Porte arrière',
+    'hood' => 'Capot',
+    'headlight' => 'Phare',
+    final String name => name.replaceAll('_', ' '),
+    _ => 'Panneau à confirmer',
+  };
+  String? get operation => switch (data['action']) {
+    'replace' => 'Remplacement',
+    'repair' => 'Réparation',
+    _ => null,
+  };
+  Map get _cost => data['recommended'] as Map? ?? const {};
+  num? get parts => _cost['parts'] as num?;
+  num? get labor => _cost['labor'] as num?;
+  num? get paint => _cost['paint'] as num?;
+  num? get total => _cost['total'] as num?;
+}
+
+int _severityRank(String? level) {
+  return switch (level) {
+    'bas' => 1,
+    'moyenne' => 2,
+    'haut' => 3,
+    _ => 0,
+  };
 }
